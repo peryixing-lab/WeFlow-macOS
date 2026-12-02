@@ -29,6 +29,7 @@ zstd = "0.13"
 rust_xlsxwriter = "0.82"
 quick-xml = "0.37"
 walkdir = "2"
+silk-codec = "0.3"
 
 [build-dependencies]
 prost-build = "0.13"

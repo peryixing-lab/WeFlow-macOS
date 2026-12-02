@@ -1692,11 +1692,16 @@ fn read_messages_from_table(
     let raw_msg_col = sel("message_content", "''");
     let raw_comp_col = sel("compress_content", "''");
 
-    let (msg_expr, comp_expr, source_expr) = match mode {
-        MessageReadMode::Full => (raw_msg_col, raw_comp_col, sel("source", "''")),
+    let (msg_expr, comp_expr, source_expr, packed_expr) = match mode {
+        MessageReadMode::Full => (
+            raw_msg_col,
+            raw_comp_col,
+            sel("source", "''"),
+            sel("packed_info_data", "X''"),
+        ),
         MessageReadMode::PrivateAggregate => {
             if is_group {
-                (raw_msg_col, raw_comp_col, "''".to_string())
+                (raw_msg_col, raw_comp_col, "''".to_string(), "X''".to_string())
             } else {
                 let m = if raw_msg_col == "''" {
                     "''".to_string()
@@ -1708,12 +1713,12 @@ fn read_messages_from_table(
                 } else {
                     format!("CASE WHEN ({lt_expr} & 4294967295) = 49 THEN {raw_comp_col} ELSE '' END")
                 };
-                (m, c, "''".to_string())
+                (m, c, "''".to_string(), "X''".to_string())
             }
         }
         MessageReadMode::AnnualAggregate => {
             if is_group {
-                (raw_msg_col, raw_comp_col, "''".to_string())
+                (raw_msg_col, raw_comp_col, "''".to_string(), "X''".to_string())
             } else {
                 let m = if raw_msg_col == "''" {
                     "''".to_string()
@@ -1729,13 +1734,13 @@ fn read_messages_from_table(
                         "CASE WHEN ({lt_expr} & 4294967295) IN (1, 49) THEN {raw_comp_col} ELSE '' END"
                     )
                 };
-                (m, c, "''".to_string())
+                (m, c, "''".to_string(), "X''".to_string())
             }
         }
     };
 
     let sql = format!(
-        "SELECT {}, {}, {lt_expr}, {}, {}, {}, {}, {msg_expr}, {comp_expr}, {source_expr} FROM \"{actual_table}\" {where_sql}",
+        "SELECT {}, {}, {lt_expr}, {}, {}, {}, {}, {msg_expr}, {comp_expr}, {source_expr}, {packed_expr} FROM \"{actual_table}\" {where_sql}",
         sel("local_id", "rowid"),
         sel("server_id", "0"),
         sel("sort_seq", "0"),
@@ -1758,6 +1763,10 @@ fn read_messages_from_table(
         let message_content = val_to_string(row.get_ref(7)?);
         let compress_content = val_to_string(row.get_ref(8)?);
         let source = val_to_string(row.get_ref(9)?);
+        let packed_info = match row.get_ref(10)? {
+            ValueRef::Blob(b) | ValueRef::Text(b) => b.to_vec(),
+            _ => Vec::new(),
+        };
         Ok((
             local_id,
             server_id,
@@ -1769,6 +1778,7 @@ fn read_messages_from_table(
             message_content,
             compress_content,
             source,
+            packed_info,
         ))
     }) else {
         return;
@@ -1786,6 +1796,7 @@ fn read_messages_from_table(
             message_content,
             compress_content,
             source,
+            packed_info,
         ) = r;
 
         let sent_ms = normalize_unix_ms(create_time);
@@ -1824,6 +1835,7 @@ fn read_messages_from_table(
                 status,
                 &content,
                 &source,
+                &packed_info,
                 &mut sender_id,
                 my_subject_id,
             ),
@@ -1981,6 +1993,37 @@ fn read_name2id_map(conn: &Connection) -> HashMap<i64, String> {
     map
 }
 
+pub(crate) fn extract_32_hex_tokens(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 32 {
+                let tok = String::from_utf8_lossy(&bytes[start..i]).to_ascii_lowercase();
+                if seen.insert(tok.clone()) {
+                    out.push(tok);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn push_unique_md5(dst: &mut Vec<String>, cand: String) {
+    let norm = cand.trim().to_ascii_lowercase();
+    if !norm.is_empty() && !dst.iter().any(|existing| existing.eq_ignore_ascii_case(&norm)) {
+        dst.push(norm);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_message_content(
     conversation_id: &str,
     local_id: i32,
@@ -1991,6 +2034,7 @@ fn parse_message_content(
     status: i64,
     raw_content: &str,
     raw_source: &str,
+    packed_info: &[u8],
     sender_id: &mut String,
     my_subject_id: &str,
 ) -> ParsedMessage {
@@ -2061,8 +2105,17 @@ fn parse_message_content(
         3 => {
             export_kind = "image";
             aggregate_category = "image";
+            for tok in extract_32_hex_tokens(packed_info) {
+                push_unique_md5(&mut media_md5s, tok);
+            }
             if let Some(md5) = extract_xml_attr(&body, "img", "md5") {
-                media_md5s.push(md5);
+                push_unique_md5(&mut media_md5s, md5);
+            }
+            if let Some(md5) = extract_xml_attr(&body, "img", "originsourcemd5") {
+                push_unique_md5(&mut media_md5s, md5);
+            }
+            if let Some(md5) = extract_xml_attr(&body, "img", "cdnthumbmd5") {
+                push_unique_md5(&mut media_md5s, md5);
             }
             if let Some(len_str) = extract_xml_attr(&body, "img", "length")
                 .or_else(|| extract_xml_attr(&body, "img", "hdlength"))
@@ -2109,8 +2162,17 @@ fn parse_message_content(
         43 => {
             export_kind = "video";
             aggregate_category = "video";
+            for tok in extract_32_hex_tokens(packed_info) {
+                push_unique_md5(&mut media_md5s, tok);
+            }
             if let Some(md5) = extract_xml_attr(&body, "videomsg", "md5") {
-                media_md5s.push(md5);
+                push_unique_md5(&mut media_md5s, md5);
+            }
+            if let Some(md5) = extract_xml_attr(&body, "videomsg", "rawmd5") {
+                push_unique_md5(&mut media_md5s, md5);
+            }
+            if let Some(md5) = extract_xml_attr(&body, "videomsg", "cdnthumbmd5") {
+                push_unique_md5(&mut media_md5s, md5);
             }
             if let Some(len_str) = extract_xml_attr(&body, "videomsg", "length") {
                 media_size_bytes = len_str.parse::<u64>().ok();
@@ -2121,7 +2183,10 @@ fn parse_message_content(
             export_kind = "emoji";
             aggregate_category = "emoji";
             if let Some(md5) = extract_xml_attr(&body, "emoji", "md5") {
-                media_md5s.push(md5);
+                push_unique_md5(&mut media_md5s, md5);
+            }
+            for tok in extract_32_hex_tokens(packed_info) {
+                push_unique_md5(&mut media_md5s, tok);
             }
             display_text = "[表情]".to_string();
         }
@@ -2152,9 +2217,10 @@ fn parse_message_content(
             let url = extract_xml_text(&body, "url").unwrap_or_default();
             let md5 = extract_xml_text(&body, "md5");
             if let Some(m) = md5 {
-                if !m.trim().is_empty() {
-                    media_md5s.push(m.trim().to_string());
-                }
+                push_unique_md5(&mut media_md5s, m);
+            }
+            for tok in extract_32_hex_tokens(packed_info) {
+                push_unique_md5(&mut media_md5s, tok);
             }
             if let Some(tot) = extract_xml_text(&body, "totallen").and_then(|s| s.parse::<u64>().ok()) {
                 media_size_bytes = Some(tot);
@@ -2398,7 +2464,173 @@ fn strip_xml_tags(input: &str) -> String {
     }
 }
 
-/// Reads `hardlink/hardlink.db` mappings from lowercase MD5 -> relative path under account dir.
+fn read_pb_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < bytes.len() && shift < 64 {
+        let b = bytes[*pos];
+        *pos += 1;
+        val |= ((b & 0x7f) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+pub(crate) fn extract_rec_extra_buffer(extra: &[u8]) -> (Option<String>, Option<String>) {
+    let mut dir3 = None;
+    let mut sub_dir = None;
+    let mut pos = 0usize;
+    while pos < extra.len() {
+        let Some(tag) = read_pb_varint(extra, &mut pos) else {
+            break;
+        };
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        match wire_type {
+            0 => {
+                if read_pb_varint(extra, &mut pos).is_none() {
+                    break;
+                }
+            }
+            1 => {
+                if pos.saturating_add(8) > extra.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            2 => {
+                let Some(len_u64) = read_pb_varint(extra, &mut pos) else {
+                    break;
+                };
+                let len = len_u64 as usize;
+                if pos.saturating_add(len) > extra.len() {
+                    break;
+                }
+                let slice = &extra[pos..pos + len];
+                pos += len;
+                if field_num == 1 || field_num == 3 {
+                    if let Ok(s) = std::str::from_utf8(slice) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            if field_num == 1 && dir3.is_none() {
+                                dir3 = Some(trimmed.to_string());
+                            } else if field_num == 3 && sub_dir.is_none() {
+                                sub_dir = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            5 => {
+                if pos.saturating_add(4) > extra.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+    (dir3, sub_dir)
+}
+
+fn is_32_hex_str(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_hardlink_candidates(
+    account_dir: &Path,
+    table: &str,
+    row_type: i64,
+    d1: &str,
+    d2: &str,
+    fname: &str,
+    extra: &[u8],
+) -> Option<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    let (dir3, sub_dir) = extract_rec_extra_buffer(extra);
+    let attach_base = {
+        let mut p = account_dir.join("msg").join("attach");
+        if !d1.is_empty() {
+            p = p.join(d1);
+        }
+        if !d2.is_empty() {
+            p = p.join(d2);
+        }
+        p
+    };
+
+    if table.eq_ignore_ascii_case("image_hardlink_info_v4") {
+        if row_type == 4 {
+            if let Some(ref d3) = dir3 {
+                cands.push(attach_base.join("Rec").join(d3).join("Img").join(fname));
+                cands.push(attach_base.join("Rec").join(d3).join(fname));
+            }
+        }
+        cands.push(attach_base.join("Img").join(fname));
+        if !d1.is_empty() {
+            cands.push(account_dir.join("msg").join("attach").join(d1).join("Img").join(fname));
+        }
+    } else if table.eq_ignore_ascii_case("video_hardlink_info_v4") {
+        if row_type == 5 {
+            if let Some(ref d3) = dir3 {
+                cands.push(attach_base.join("Rec").join(d3).join("V").join(fname));
+                cands.push(attach_base.join("Rec").join(d3).join(fname));
+            }
+        }
+        if !d1.is_empty() {
+            cands.push(account_dir.join("msg").join("video").join(d1).join(fname));
+            if !d2.is_empty() {
+                cands.push(
+                    account_dir
+                        .join("msg")
+                        .join("video")
+                        .join(d1)
+                        .join(d2)
+                        .join(fname),
+                );
+            }
+        }
+    } else if table.eq_ignore_ascii_case("file_hardlink_info_v4") {
+        if row_type == 6 {
+            if let Some(ref d3) = dir3 {
+                if let Some(ref sd) = sub_dir {
+                    cands.push(attach_base.join("Rec").join(d3).join("F").join(sd).join(fname));
+                }
+                cands.push(attach_base.join("Rec").join(d3).join("F").join(fname));
+                cands.push(attach_base.join("Rec").join(d3).join(fname));
+            }
+        }
+        if !d1.is_empty() {
+            cands.push(account_dir.join("msg").join("file").join(d1).join(fname));
+            if !d2.is_empty() {
+                cands.push(
+                    account_dir
+                        .join("msg")
+                        .join("file")
+                        .join(d1)
+                        .join(d2)
+                        .join(fname),
+                );
+            }
+        }
+    }
+
+    let mut fallback = account_dir.to_path_buf();
+    if !d1.is_empty() {
+        fallback = fallback.join(d1);
+    }
+    if !d2.is_empty() {
+        fallback = fallback.join(d2);
+    }
+    cands.push(fallback.join(fname));
+
+    cands.into_iter().find(|p| p.is_file())
+}
+
+/// Reads `hardlink/hardlink.db` mappings from lowercase MD5 -> resolved path under account dir.
 pub fn read_hardlink_index(
     layout: &AccountDbLayout,
     default_key_hex: Option<&str>,
@@ -2430,34 +2662,53 @@ pub fn read_hardlink_index(
         let dir_table = find_table_case_insensitive(&conn, "dir2id");
         if cols.contains("dir1") && cols.contains("dir2") && dir_table.is_some() {
             let dt = dir_table.unwrap();
+            let type_expr = if cols.contains("type") { "h.type" } else { "0" };
+            let extra_expr = if cols.contains("extra_buffer") {
+                "h.extra_buffer"
+            } else {
+                "X''"
+            };
             let sql = format!(
-                "SELECT h.md5, d1.username, d2.username, h.file_name \
+                "SELECT h.md5, d1.username, d2.username, h.file_name, {type_expr}, {extra_expr} \
                  FROM \"{actual}\" h \
                  LEFT JOIN \"{dt}\" d1 ON h.dir1 = d1.rowid \
                  LEFT JOIN \"{dt}\" d2 ON h.dir2 = d2.rowid"
             );
             if let Ok(mut stmt) = conn.prepare(&sql) {
                 if let Ok(rows) = stmt.query_map([], |r| {
+                    let extra = match r.get_ref(5)? {
+                        ValueRef::Blob(b) | ValueRef::Text(b) => b.to_vec(),
+                        _ => Vec::new(),
+                    };
                     Ok((
                         val_to_string(r.get_ref(0)?),
                         val_to_string(r.get_ref(1)?),
                         val_to_string(r.get_ref(2)?),
                         val_to_string(r.get_ref(3)?),
+                        val_to_i64(r.get_ref(4)?).unwrap_or(0),
+                        extra,
                     ))
                 }) {
-                    for (md5, d1, d2, fname) in rows.flatten() {
+                    for (md5, d1, d2, fname, row_type, extra) in rows.flatten() {
                         if md5.is_empty() || fname.is_empty() {
                             continue;
                         }
-                        let mut p = layout.account_dir.clone();
-                        if !d1.is_empty() {
-                            p = p.join(&d1);
-                        }
-                        if !d2.is_empty() {
-                            p = p.join(&d2);
-                        }
-                        p = p.join(&fname);
-                        if p.is_file() {
+                        if let Some(p) = resolve_hardlink_candidates(
+                            &layout.account_dir,
+                            table,
+                            row_type,
+                            &d1,
+                            &d2,
+                            &fname,
+                            &extra,
+                        ) {
+                            if let Some(stem) = Path::new(&fname).file_stem().and_then(|s| s.to_str())
+                            {
+                                let stem_lower = stem.to_ascii_lowercase();
+                                if is_32_hex_str(&stem_lower) {
+                                    map.entry(stem_lower).or_insert_with(|| p.clone());
+                                }
+                            }
                             map.insert(md5.to_ascii_lowercase(), p);
                         }
                     }
@@ -2468,7 +2719,194 @@ pub fn read_hardlink_index(
     map
 }
 
+#[derive(Debug, Clone)]
+pub struct StoreEmoticonEntry {
+    pub package_md5: String,
+    pub emoticon_offset: usize,
+    pub emoticon_size: usize,
+    pub thumb_offset: usize,
+    pub thumb_size: usize,
+}
+
+pub fn read_store_emoticon_index(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+) -> HashMap<String, StoreEmoticonEntry> {
+    let mut map = HashMap::new();
+    let Some(db_path) = &layout.emoticon_db else {
+        return map;
+    };
+    let Ok(conn) = open_db_readonly(
+        db_path,
+        &layout.storage_root,
+        default_key_hex,
+        per_db_keys,
+        snapshot_dir,
+    ) else {
+        return map;
+    };
+    let Some(table) = find_table_case_insensitive(&conn, "kStoreEmoticonFilesTable") else {
+        return map;
+    };
+    let cols = table_columns(&conn, &table);
+    if !cols.contains("package_id_")
+        || !cols.contains("md5_")
+        || !cols.contains("emoticon_size_")
+        || !cols.contains("emoticon_offset_")
+    {
+        return map;
+    }
+    let thumb_size_col = if cols.contains("thumb_size_") {
+        "thumb_size_"
+    } else {
+        "0"
+    };
+    let thumb_off_col = if cols.contains("thumb_offset_") {
+        "thumb_offset_"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT package_id_, md5_, emoticon_offset_, emoticon_size_, {thumb_off_col}, {thumb_size_col} FROM \"{table}\""
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            val_to_string(r.get_ref(0)?),
+            val_to_string(r.get_ref(1)?),
+            val_to_i64(r.get_ref(2)?).unwrap_or(0),
+            val_to_i64(r.get_ref(3)?).unwrap_or(0),
+            val_to_i64(r.get_ref(4)?).unwrap_or(0),
+            val_to_i64(r.get_ref(5)?).unwrap_or(0),
+        ))
+    }) else {
+        return map;
+    };
+    for (pkg_id, md5_val, eoff, esz, toff, tsz) in rows.flatten() {
+        let md5_lower = md5_val.trim().to_ascii_lowercase();
+        if pkg_id.trim().is_empty() || md5_lower.is_empty() || esz <= 0 || eoff < 0 {
+            continue;
+        }
+        map.insert(
+            md5_lower,
+            StoreEmoticonEntry {
+                package_md5: md5_hex(pkg_id.trim()),
+                emoticon_offset: eoff as usize,
+                emoticon_size: esz as usize,
+                thumb_offset: toff.max(0) as usize,
+                thumb_size: tsz.max(0) as usize,
+            },
+        );
+    }
+    map
+}
+
+#[derive(Default)]
+pub struct ConversationVoiceBlobs {
+    pub by_svr_id: HashMap<i64, Vec<u8>>,
+    pub by_local_id: HashMap<i32, Vec<u8>>,
+}
+
+/// Batch-reads voice payload blobs for a single conversation by opening each `media_*.db` once.
+pub fn read_conversation_voice_blobs(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+    conversation_id: &str,
+    voice_keys: &[(i64, i32)],
+) -> ConversationVoiceBlobs {
+    let mut out = ConversationVoiceBlobs::default();
+    if voice_keys.is_empty() {
+        return out;
+    }
+
+    let mut need_svr: HashSet<i64> = voice_keys
+        .iter()
+        .filter_map(|&(svr, _)| if svr > 0 { Some(svr) } else { None })
+        .collect();
+    let mut need_local: HashSet<i32> = voice_keys.iter().map(|&(_, lid)| lid).collect();
+    let chat_id = md5_hex(conversation_id);
+
+    for db_path in &layout.media_dbs {
+        if need_svr.is_empty() && need_local.is_empty() {
+            break;
+        }
+        let Ok(conn) = open_db_readonly(
+            db_path,
+            &layout.storage_root,
+            default_key_hex,
+            per_db_keys,
+            snapshot_dir,
+        ) else {
+            continue;
+        };
+        let Some(table) = find_table_case_insensitive(&conn, "VoiceInfo") else {
+            continue;
+        };
+        let cols = table_columns(&conn, &table);
+        let data_col = if cols.contains("voice_data") {
+            "voice_data"
+        } else {
+            continue;
+        };
+
+        if cols.contains("svr_id") && !need_svr.is_empty() {
+            let sql = format!("SELECT {data_col} FROM \"{table}\" WHERE svr_id = ?1 LIMIT 1");
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                let pending: Vec<i64> = need_svr.iter().copied().collect();
+                for svr_id in pending {
+                    if let Ok(blob) = stmt.query_row(params![svr_id], |r| r.get::<_, Vec<u8>>(0)) {
+                        if !blob.is_empty() {
+                            out.by_svr_id.insert(svr_id, blob);
+                            need_svr.remove(&svr_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if cols.contains("chat_name_id") && cols.contains("local_id") && !need_local.is_empty() {
+            // Only query local_id fallback for items not yet resolved via svr_id.
+            let remaining_locals: Vec<i32> = voice_keys
+                .iter()
+                .filter(|&&(svr, _)| svr <= 0 || !out.by_svr_id.contains_key(&svr))
+                .map(|&(_, lid)| lid)
+                .filter(|lid| need_local.contains(lid))
+                .collect();
+            if !remaining_locals.is_empty() {
+                let sql = format!(
+                    "SELECT v.{data_col} FROM \"{table}\" v JOIN Name2Id n ON v.chat_name_id = n.rowid WHERE (n.user_name = ?1 OR n.user_name = ?2) AND v.local_id = ?3 LIMIT 1"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    for local_id in remaining_locals {
+                        if !need_local.contains(&local_id) {
+                            continue;
+                        }
+                        if let Ok(blob) = stmt.query_row(
+                            params![conversation_id, &chat_id, local_id],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        ) {
+                            if !blob.is_empty() {
+                                out.by_local_id.insert(local_id, blob);
+                                need_local.remove(&local_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// Reads voice payload bytes from `media/media_*.db` by matching `svr_id` / `create_time` / `local_id`.
+#[allow(dead_code)]
 pub fn read_voice_blob(
     layout: &AccountDbLayout,
     default_key_hex: Option<&str>,

@@ -70,7 +70,12 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn detect_ffmpeg() -> Option<PathBuf> {
+pub fn detect_ffmpeg() -> Option<PathBuf> {
+    if let Some(env_p) = env_path("ALPHA_FFMPEG_PATH") {
+        if env_p.is_file() {
+            return Some(env_p);
+        }
+    }
     for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
         let p = PathBuf::from(candidate);
         if p.is_file() {
