@@ -4,16 +4,42 @@
 
 <h1 align="center">WeFlow-macOS</h1>
 
+<p align="center">
+  <strong>专为 macOS Apple Silicon 适配的全本地微信聊天记录提取、多格式导出与年度报告工具</strong>
+</p>
 
-## 简介
+<p align="center">
+  <a href="https://github.com/peryixing-lab/WeFlow-macOS/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/WeFlow-macOS?style=flat-square&label=Release&color=7C3AED" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111111?style=flat-square" alt="macOS Apple Silicon" />
+  <img src="https://img.shields.io/badge/Rust-SQLCipher%204%20%C2%B7%20WeChat%204.0--4.2%2B-8B5CF6?style=flat-square" alt="Rust SQLCipher 4 WeChat 4.0-4.2+" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-blue.svg?style=flat-square" alt="CC BY-NC-SA 4.0" /></a>
+</p>
 
-**WeFlow-macOS（WeFlow-Lite）** 是一款专为 macOS Apple Silicon（M 系列芯片）适配的全本地微信聊天记录提取、浏览、导出与统计分析工具。
+<p align="center">
+  <a href="https://github.com/peryixing-lab/WeFlow-macOS/releases/latest"><strong>下载 macOS 版</strong></a> ·
+  <a href="#这个工具能帮你搞定什么">核心功能</a> ·
+  <a href="#安装与使用三步完成含关闭与恢复-sip-完整指南">安装与使用</a> ·
+  <a href="#独立命令行模式可选">CLI 模式</a> ·
+  <a href="#从源码构建与本地开发macos-apple-silicon">源码构建</a> ·
+  <a href="#项目结构">项目结构</a> ·
+  <a href="#开源协议与致谢">开源协议</a>
+</p>
 
-- **全本地处理**：所有密钥提取、数据库解密、消息检索、年度/双人统计与媒体导出均在本机离线完成，不上传任何聊天数据或密钥信息。
-- **只读不改原库**：只读读取微信沙盒容器目录 `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/`，存在 WAL 日志时自动使用隔离快照副本，绝不修改微信原始数据库文件。
-- **支持全历史分片**：自动捕获微信 WCDB 主密码并派生全部消息分片（`message_0.db`, `message_1.db`, ...），避免只扫到最近几个月记录。
+---
 
-## 主要功能
+> 在 Apple Silicon Mac 上升级到微信 4.0–4.2+ 后，想把几年攒下来的私聊、群聊与图片语音完整离线备份成 Markdown / HTML / Excel，或者生成一份年度与双人互动报告——却发现传统脚本只扫得到最近几个月的分片，甚至必须长期裸奔关闭 SIP？
+
+在 macOS 上离线备份与分析新版微信记录时，通常都会遇到这几个现实卡点：
+
+- 微信 4.1 / 4.2+ 采用分片加密的 SQLCipher 4（WCDB）数据库，手工逐库找密钥耗时且极易漏掉早期历史分片（`message_0.db`, `message_1.db`, ...）；
+- 许多工具要求长期关闭系统完整性保护（SIP），或者直接读写微信原始沙盒数据库，带来安全与坏库风险；
+- 聊天记录里的 `.dat` 加密图片、语音与附件分散存放，导出后难以保持完整时间线与本地离线可查阅体验。
+
+**`WeFlow-macOS（WeFlow-Lite）`** 基于 **Rust 独立加解密引擎 + 桌面工作台** 专为 Apple Silicon（M 系列芯片）适配：**全程离线只读不改原库**（WAL 自动快照隔离），首次提取捕获 WCDB 主密码并**一次性派生全历史分片密钥加密存入本地保险库**，随后即可**立即恢复完整 SIP** 长期日常浏览、导出与生成年度报告。
+
+---
+
+## 这个工具能帮你搞定什么？
 
 - **一键提取数据库与图片密钥**：自动适配 WeChat 4.0（Mach VM 内存扫描）与 WeChat 4.1 / 4.2+（自动重启微信并通过 `lldb` 拦截 `CommonCrypto` 捕获主密码并派生全部加密库密钥），支持自动推导或手动配置 `.dat` 图片 XOR/AES 密钥。
 - **多格式聊天与媒体导出**：支持 `txt`、`csv`、`json`、`html`、`markdown`、`xlsx` 等多格式批量导出，支持同步解密并整理图片、语音、视频、文件与表情媒体。
@@ -28,7 +54,7 @@
 
 ---
 
-## 快速开始（三步完成，含关闭与恢复 SIP 完整指南）
+## 安装与使用（三步完成，含关闭与恢复 SIP 完整指南）
 
 > **重要说明**：在 macOS 上**只需在“首次提取密钥”时进入恢复模式临时关闭一次 SIP 调试限制**。提取成功后，所有分片密钥与微信 WCDB 主密码会加密保存在本机保险库中，**随后即可立即恢复完整 SIP（`csrutil enable`）长期日常使用**——恢复完整 SIP 后不仅照常浏览、搜索、导出和生成年度报告，后续微信随着聊天增长新生成的 `message_*.db` 分片也会在本地自动派生密钥，无需再次关闭 SIP（除非更换新微信号或清空保险库）。
 
@@ -157,7 +183,20 @@ npm run package
 
 表情图像为可选本地资源，详情参见 [表情资源说明](apps/desktop/src/renderer/public/wxemoji/NOTICE.md)。
 
-## 致谢与开源协议
+---
+
+## 项目结构
+
+| 路径 | 说明 |
+| :--- | :--- |
+| [`apps/desktop/`](apps/desktop/) | macOS Apple Silicon 桌面客户端（会话浏览、多格式导出、年度/双人报告与打包配置） |
+| [`engine/src/`](engine/src/) | Rust 独立运行时引擎（`key_extract.rs`、`wcdb.rs`、`vault.rs`、`export.rs`、`media.rs`、`aggregate.rs` 与 CLI） |
+| [`contracts/`](contracts/) | 桌面端与 Rust 引擎共享的 Protobuf 通信契约与安全约束定义 |
+| [`tools/`](tools/) | 构建、打包与工程辅助脚本 |
+
+---
+
+## 开源协议与致谢
 
 - 上游项目：[hicccc77/WeFlow](https://github.com/hicccc77/WeFlow)
 - 本项目基于 **CC BY-NC-SA 4.0** 协议发布，详情见 [LICENSE](LICENSE)。
