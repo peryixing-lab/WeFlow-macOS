@@ -44,7 +44,12 @@ import {
 // wait). A cold boot with on-access scanning can exceed the 5 s request default;
 // an Engine that fails still exits and is reported at once.
 const ENGINE_STARTUP_TIMEOUT_MS = 180_000
-const LITE_STARTUP_BUDGET_MS = 120_000
+const LITE_STARTUP_BUDGET_MS = 240_000
+// Account open/discovery/key-import runs SQLCipher key derivation and busy-wait
+// inside data-host; give it a real budget so cold disks or WeChat WAL locks
+// never trigger a 5 s timeout and wedge EngineRequestQueue for 240 s.
+const ACCOUNT_OPERATION_TIMEOUT_MS = 60_000
+const APP_LOCK_STATUS_TIMEOUT_MS = 30_000
 const ENGINE_STOP_GRACE_MS = 1500
 const ENGINE_PROTECTION_DRAIN_MS = 75_000
 
@@ -206,7 +211,14 @@ export class EngineClient {
     const inherited = this.pinnedRuntime?.environment ?? Object.fromEntries(
       Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith('ALPHA_'))
     )
-    const nativeHost = this.pinnedRuntime ? resolve(this.pinnedRuntime.binRoot, 'alpha-data-host.exe') : ''
+    const exeExt = process.platform === 'win32' ? '.exe' : ''
+    const libName = (base: string) =>
+      process.platform === 'win32'
+        ? `${base}.dll`
+        : process.platform === 'darwin'
+          ? `lib${base}.dylib`
+          : `lib${base}.so`
+    const nativeHost = this.pinnedRuntime ? resolve(this.pinnedRuntime.binRoot, `alpha-data-host${exeExt}`) : ''
     const childEnvironment = runtimeEnvironment(
       workspace,
       nativeHost,
@@ -216,23 +228,34 @@ export class EngineClient {
     if (this.pinnedRuntime) {
       const bin = this.pinnedRuntime.binRoot
       Object.assign(childEnvironment, {
-        ALPHA_NATIVE_LIBRARY_PATH: resolve(bin, 'alpha_native.dll'),
-        ALPHA_WCDB_LIBRARY_PATH: resolve(bin, 'alpha_sqlcipher_readonly.dll'),
-        ALPHA_XKEY_HELPER_PATH: resolve(bin, 'alpha_xkey_helper.exe'),
-        ALPHA_XKEY_LEGACY_LIBRARY_PATH: resolve(bin, 'alpha_xkey.dll'),
-        ALPHA_FFMPEG_PATH: resolve(bin, 'ffmpeg.exe'),
-        ALPHA_NATIVE_VAULT_KEY_PROVIDER: 'dpapi',
+        ALPHA_NATIVE_LIBRARY_PATH: resolve(bin, libName('alpha_native')),
+        ALPHA_WCDB_LIBRARY_PATH: resolve(bin, libName('alpha_sqlcipher_readonly')),
+        ALPHA_XKEY_HELPER_PATH: resolve(bin, `alpha_xkey_helper${exeExt}`),
+        ALPHA_NATIVE_VAULT_KEY_PROVIDER: process.platform === 'win32' ? 'dpapi' : 'file',
         ALPHA_WORKER_SUPERVISOR: '0',
-        ALPHA_FUNCTION_DIAGNOSTICS: '1'
+        ALPHA_FUNCTION_DIAGNOSTICS: '1',
+        ...(process.platform === 'win32'
+          ? {
+              ALPHA_XKEY_LEGACY_LIBRARY_PATH: resolve(bin, 'alpha_xkey.dll'),
+              ALPHA_FFMPEG_PATH: resolve(bin, 'ffmpeg.exe')
+            }
+          : {})
       })
-      const executable = resolve(bin, 'alpha-engine.exe')
+      const executable = resolve(bin, `alpha-engine${exeExt}`)
       const startupError = runtimeStartupError(executable, childEnvironment)
       if (startupError) return this.status = { state: 'unavailable', components: [], errorCode: startupError }
     }
     if (startup.detailEnabled) childEnvironment[STARTUP_DETAIL_ENV] = '1'
     if (this.mediaCacheDirectory) childEnvironment.ALPHA_MEDIA_CACHE_ROOT = this.mediaCacheDirectory()
     this.mediaCacheRoot = childEnvironment.ALPHA_MEDIA_CACHE_ROOT ?? ''
-    try { await prepareRuntimeEnvironment(childEnvironment) }
+    try {
+      await prepareRuntimeEnvironment(childEnvironment, {
+        resourcesRoot: resources,
+        binRoot: this.pinnedRuntime?.binRoot,
+        isPackaged: app.isPackaged,
+        requireTrustLayout: false
+      })
+    }
     catch (error) {
       if (this.protectionFailureCode) return this.status
       return this.status = { state: 'unavailable', components: [], errorCode: runtimePreparationCode(error) }
@@ -402,7 +425,7 @@ export class EngineClient {
   async getApplicationLockStatus(deadline?: number): Promise<ApplicationLockStatus> {
     await this.start()
     const request = { requestId: this.nextRequestId++, getApplicationLockStatus: {} }
-    const frame = deadline === undefined ? await this.call(request) : await this.callReportExport(request, deadline)
+    const frame = deadline === undefined ? await this.call(request, APP_LOCK_STATUS_TIMEOUT_MS) : await this.callReportExport(request, deadline)
     if (frame.error) throw new Error(frame.error.code)
     if (!frame.getApplicationLockStatus?.status) throw new Error('APP_LOCK_STATUS_MISSING')
     return mapApplicationLockStatus(frame.getApplicationLockStatus.status)
@@ -538,7 +561,11 @@ export class EngineClient {
     xorKey: number,
     aesKey: Uint8Array
   ): Promise<ImageMediaStatus> {
-    const modeLabel = mode === ImageKeyConfigureMode.IMAGE_KEY_CONFIGURE_MODE_AUTO ? 'auto' : 'manual'
+    const modeLabel = mode === ImageKeyConfigureMode.IMAGE_KEY_CONFIGURE_MODE_AUTO
+      ? 'auto'
+      : mode === ImageKeyConfigureMode.IMAGE_KEY_CONFIGURE_MODE_MEMORY
+        ? 'memory'
+        : 'manual'
     const started = Date.now()
     this.imageKeyDiagnostics.record(`configure start mode=${modeLabel} account=${accountId.trim()}`)
     await this.start()
@@ -578,7 +605,7 @@ export class EngineClient {
     const response = await this.call({
       requestId: this.nextRequestId++,
       listAccounts: {}
-    })
+    }, ACCOUNT_OPERATION_TIMEOUT_MS)
     if (response.error) throw new Error(response.error.code)
     return (response.listAccounts?.accounts ?? []).map(mapAccount)
   }
@@ -590,7 +617,7 @@ export class EngineClient {
     const response = await this.call({
       requestId: this.nextRequestId++,
       discoverAccounts: { sourceLocation: trimmed }
-    })
+    }, ACCOUNT_OPERATION_TIMEOUT_MS)
     if (response.error) throw new Error(response.error.code)
     return (response.discoverAccounts?.accounts ?? []).map(mapAccount)
   }
@@ -618,7 +645,7 @@ export class EngineClient {
       const response = await this.call({
         requestId: this.nextRequestId++,
         importDatabaseKey: { accountId: trimmedAccount, databaseKey: key }
-      })
+      }, ACCOUNT_OPERATION_TIMEOUT_MS)
       if (response.error) throw new Error(response.error.code)
       if (!response.importDatabaseKey?.account) throw new Error('ACCOUNT_RESPONSE_MISSING')
       return mapAccount(response.importDatabaseKey.account)
@@ -684,7 +711,7 @@ export class EngineClient {
     const response = await this.call({
       requestId: this.nextRequestId++,
       selectAccount: { accountId: trimmed }
-    })
+    }, ACCOUNT_OPERATION_TIMEOUT_MS)
     if (response.error) throw new Error(response.error.code)
     if (!response.selectAccount?.account) throw new Error('ACCOUNT_RESPONSE_MISSING')
     return mapAccount(response.selectAccount.account)

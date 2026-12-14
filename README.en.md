@@ -183,7 +183,7 @@ npm run dev
 npm run package
 ```
 
-Build artifacts are output to `apps/desktop/release-lite/` (including `WeFlow-Lite-1.1.0-arm64.dmg`, `WeFlow-Lite-1.1.0-arm64.zip`, and `mac-arm64/WeFlow-Lite.app`).
+Build artifacts are output to `apps/desktop/release-lite/` (including `WeFlow-Lite-1.5.0-arm64.dmg`, `WeFlow-Lite-1.5.0-arm64.zip`, and `mac-arm64/WeFlow-Lite.app`).
 
 Emoji graphics are optional local assets; see [Emoji Asset Notice](apps/desktop/src/renderer/public/wxemoji/NOTICE.md) for details.
 

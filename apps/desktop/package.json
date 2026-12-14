@@ -1,6 +1,6 @@
 {
   "name": "@weflow-lite/desktop",
-  "version": "1.1.0",
+  "version": "1.5.0",
   "description": "WeFlow-Lite desktop",
   "private": true,
   "main": "out/main/index.js",
@@ -10,8 +10,11 @@
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/*.test.ts src/renderer/src/*.test.ts",
     "build": "node ../../tools/dev-cache-command.mjs build:compile",
     "build:compile": "electron-vite build && node tools/check-sandbox-preloads.cjs",
-    "package:windows": "npm run build:compile && electron-builder --win --x64 --publish never",
-    "package:mac": "npm run build:compile && electron-builder --mac --arm64 --publish never"
+    "package:windows:dir": "npm run build:compile && electron-builder --win --x64 --dir --publish never",
+    "package:windows": "npm run build:compile && electron-builder --win nsis --x64 --publish never",
+    "package:mac": "npm run build:compile && electron-builder --mac --arm64 --publish never",
+    "package:macos": "npm run build:compile && electron-builder --mac --arm64 --publish never",
+    "package:linux": "npm run build:compile && electron-builder --linux --x64 --publish never"
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.14.0",

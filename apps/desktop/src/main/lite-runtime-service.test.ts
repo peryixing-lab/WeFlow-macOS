@@ -32,11 +32,12 @@ function serviceFixture(t: TestContext) {
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const resources = join(root, 'resources')
   const payload = join(resources, 'runtime-payload')
-  const executable = join(payload, 'weflow-lite-runtime-release.exe')
+  const executable = join(payload, process.platform === 'win32' ? 'weflow-lite-runtime-release.exe' : 'weflow-lite-runtime-release')
   const profile = join(root, 'profile')
   mkdirSync(payload, { recursive: true })
   mkdirSync(profile, { recursive: true })
   writeFileSync(executable, 'synthetic runtime executable')
+  if (process.platform !== 'win32') chmodSync(executable, 0o755)
   return { root, resources, payload, executable, profile }
 }
 
@@ -73,7 +74,10 @@ function runtimeFixture() {
 const runtimeFailures = (failures: string[]) => ({ failed: (code: string) => { failures.push(code) }, exited() {} })
 
 test('withRuntimeReleaseExecutable validates layout and surfaces missing executable errors', async t => {
-  if (process.platform !== 'win32' || process.arch !== 'x64') return
+  const supported = (process.platform === 'win32' && process.arch === 'x64') ||
+    (process.platform === 'darwin' && process.arch === 'arm64') ||
+    (process.platform === 'linux' && process.arch === 'x64')
+  if (!supported) return
   const candidate = serviceFixture(t)
   const seen = await withRuntimeReleaseExecutable(candidate.resources, undefined, image => image)
   assert.equal(seen, candidate.executable)
@@ -313,6 +317,25 @@ test('live child pipe splits ACK cleanly on stderr with zero arguments', { timeo
   await runtime.ready
   runtime.assertReady()
   assert.deepEqual(failures, [])
+})
+
+test('non-zero and crash pre-ready exits preserve classified engineExitCode instead of ENGINE_STOPPED', async t => {
+  for (const [exitCode, expectedCode] of [
+    [0xC0000135, 'ENGINE_RUNTIME_LIBRARY_MISSING'],
+    [0xC000007B, 'ENGINE_BINARY_INVALID'],
+    [0xE0040007, 'ENGINE_CRASHED'],
+    [1, 'ENGINE_EXITED']
+  ] as const) {
+    const child = runtimeFixture()
+    const scoped = new AbortController()
+    t.after(() => scoped.abort())
+    const failures: string[] = []
+    const runtime = launchRuntimeWithExecutable('synthetic', { cwd: '.', env: {}, signal: scoped.signal },
+      runtimeFailures(failures), child.launch)
+    child.close(exitCode)
+    await assert.rejects(runtime.ready, new RegExp(expectedCode))
+    assert.deepEqual(failures, [expectedCode])
+  }
 })
 
 test('macOS resolves weflow-lite-runtime-release and requires executable permission', { skip: process.platform !== 'darwin' }, async t => {

@@ -234,7 +234,7 @@ test('live compiled macOS Rust engine passes full Protobuf wire validation acros
   const hello = (await rpc({
     hello: {
       protocol: { major: 1, minor: 0 },
-      desktopVersion: '1.1.0',
+      desktopVersion: '1.5.0',
       desktopBuildId: 'macos-e2e',
       clientNonce: new Uint8Array([1, 2, 3, 4]),
       bootstrapProof: new Uint8Array()
@@ -260,6 +260,9 @@ test('live compiled macOS Rust engine passes full Protobuf wire validation acros
   // 3. Conversations, contacts, messages, search
   const convs = (await rpc({ listConversations: { accountId } })).listConversations
   assert.equal(convs?.items.length, 2)
+  const aliceConv = convs?.items.find(item => item.id === 'wxid_alice')
+  assert.equal(aliceConv?.remark, 'Alice Remark')
+  assert.equal(aliceConv?.nickname, 'Alice')
 
   const contacts = (await rpc({ listContacts: { accountId, query: '', limit: 50, offset: 0, ascending: true } })).listContacts
   assert.ok((contacts?.response?.items.length ?? 0) >= 3)

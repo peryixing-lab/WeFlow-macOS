@@ -1264,6 +1264,8 @@ pub fn handle_list_conversations(
             official_account_kind: c.official_account_kind,
             unread_count: c.unread_count,
             is_muted: c.is_muted,
+            remark: c.remark,
+            nickname: c.nickname,
         })
         .collect();
 

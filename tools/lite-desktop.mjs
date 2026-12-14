@@ -47,20 +47,28 @@ function checkRuntimeReleaseBinary(executable, requireExecBit = false) {
   }
 }
 
+function packageCommandForHost() {
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    return { script: 'package:windows', executable: 'weflow-lite-runtime-release.exe', requireExecBit: false }
+  }
+  if (process.platform === 'darwin' && (process.arch === 'arm64' || process.arch === 'x64')) {
+    return { script: 'package:macos', executable: 'weflow-lite-runtime-release', requireExecBit: true }
+  }
+  if (process.platform === 'linux' && process.arch === 'x64') {
+    return { script: 'package:linux', executable: 'weflow-lite-runtime-release', requireExecBit: true }
+  }
+  throw new Error('The Lite resource build supports Windows x64, macOS arm64/x64, and Linux x64')
+}
+
+const hostConfig = packageCommandForHost()
 const root = fileURLToPath(new URL('../', import.meta.url))
 const desktop = fileURLToPath(new URL('../apps/desktop/', import.meta.url))
 const resources = join(desktop, 'resources', 'runtime', 'runtime-payload')
-const isWindows = process.platform === 'win32' && process.arch === 'x64'
-const isMac = process.platform === 'darwin' && (process.arch === 'arm64' || process.arch === 'x64')
-if (!isWindows && !isMac) {
-  throw new Error('The current Lite resource build supports Windows x64 and macOS arm64/x64')
-}
-const binaryName = isWindows ? 'weflow-lite-runtime-release.exe' : 'weflow-lite-runtime-release'
-const verifierExecutable = join(resources, binaryName)
+const verifierExecutable = join(resources, hostConfig.executable)
 const mode = process.argv[2]
 if (process.argv.length !== 3 || !['dev', 'package'].includes(mode)) throw new Error('Expected dev or package')
 try {
-  checkRuntimeReleaseBinary(verifierExecutable, !isWindows)
+  checkRuntimeReleaseBinary(verifierExecutable, hostConfig.requireExecBit)
 } catch (error) {
   throw new Error(`Install the verified Lite runtime payload in ${resources}`, { cause: error })
 }
@@ -80,7 +88,7 @@ const taskEnv = {
 }
 const npm = process.env.npm_execpath
 if (!npm) throw new Error('Start the shell through npm run dev or npm run package')
-const shellCommand = mode === 'dev' ? 'dev' : (isMac ? 'package:mac' : 'package:windows')
+const shellCommand = mode === 'dev' ? 'dev' : hostConfig.script
 let failure = null
 try {
   let code = 1

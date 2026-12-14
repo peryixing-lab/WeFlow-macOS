@@ -129,6 +129,11 @@ const CATALOG: Record<string, Diagnosis> = {
     cause: '密钥无法加密保存到本机保险库：保险库未配置或根密钥文件不可写。',
     action: '重启 WeFlow-Lite 重建保险库；仍失败时检查数据目录权限。'
   },
+  NATIVE_VAULT_KEY_PROVIDER_INVALID: {
+    title: '本机密钥保护服务无效',
+    cause: '当前环境未正确初始化本机密钥保险库提供程序。',
+    action: '重启 WeFlow-Lite；仍失败时重新安装最新版本。'
+  },
   DATABASE_KEY_IMPORT_FAILED: {
     title: '密钥导入未完成',
     cause: '取钥或导入链路返回了未分类错误，真实原因已写入终端日志。',
@@ -244,20 +249,67 @@ const CATALOG: Record<string, Diagnosis> = {
     cause: '取到的候选密钥没有通过数据库只读校验，结果不可用。',
     action: '重试一次；持续失败请确认微信已登录该账号。'
   },
+  KEY_ADMIN_AUTH_CANCELED: {
+    title: '已取消管理员授权',
+    cause: '在系统管理员密码确认窗口点击了取消，本次自动取钥未开始。',
+    action: '重新点击“连接微信”，并在系统弹窗中完成 Mac 登录密码或触控 ID 确认。'
+  },
   KEY_HELPER_BUSY: {
     title: '上一次取钥仍在进行',
     cause: '上一次取钥的组件还没有结束。它会在自己的时限内退出。',
     action: '稍后再试；若持续出现，等待几分钟后重新点击“连接微信”。'
   },
+  KEY_HELPER_DEPENDENCY_MISSING: {
+    title: '缺少 Frida 命令行工具',
+    cause: 'macOS 自动取钥所需的 Frida 命令行工具没有找到。',
+    action: '在终端执行 pip3 install --user frida-tools（Apple 芯片请使用原生 arm64 Python）后重试，或改用手动输入密钥。'
+  },
+  KEY_HELPER_POLICY_REJECTED: {
+    title: '取钥辅助程序拒绝了本次获取',
+    cause: '取钥辅助程序的运行检查没有通过，本次没有获取到密钥。WeFlow-Lite 的其他功能不受影响。',
+    action: '重试一次；持续失败请导出问题日志反馈，日志里带有定位信息。'
+  },
+  KEY_SIP_ENABLED: {
+    title: '需要先关闭系统完整性保护（SIP）',
+    cause: 'macOS 自动取钥需要附加到微信进程，当前 Mac 的 SIP 调试限制处于开启状态，取钥没有开始。',
+    action: '进入恢复模式（Apple 芯片请关机后长按电源键）打开终端执行 csrutil disable（或 csrutil enable --without debug），重启电脑后再重试；也可在下方展开“输入密钥”手动连接。'
+  },
+  FRIDA_FAILED: { title: '取钥组件执行失败', cause: '取钥组件未完成执行，现有信息不能确定失败阶段。', action: '请导出问题日志，按具体阶段检查运行环境。' },
+  FRIDA_PYTHON_RESOLVE_FAILED: { title: '无法定位取钥解释器', cause: 'Frida 启动脚本对应的 Python 不可读取或不可执行。', action: '检查当前 Frida 安装环境；在同一环境重新安装 frida-tools。' },
+  FRIDA_PYTHON_IMPORT_FAILED: { title: '取钥依赖加载失败', cause: '当前取钥解释器无法加载 Frida 依赖。', action: '在当前 Frida 对应的 Python 环境安装或修复 frida，避免混用多个解释器。' },
+  FRIDA_ATTACH_FAILED: { title: '无法附加到微信进程取钥', cause: '取钥组件在附加微信进程时失败。', action: '检查微信是否仍在运行、附加权限（SIP 状态），并确认 Frida 使用原生 Apple Silicon (arm64) Python 环境而非 Intel Rosetta 环境后重试。' },
+  FRIDA_PYTHON_EXITED: { title: '取钥进程提前退出', cause: '取钥进程未完成捕获就退出了。', action: '请导出问题日志核对退出阶段及退出码。' },
+  FRIDA_PYTHON_SIGNALED: { title: '取钥进程被系统终止', cause: '取钥进程被信号中断。', action: '检查系统诊断与日志中的终止信号。' },
+  FRIDA_SESSION_DETACHED: { title: '取钥连接已断开', cause: 'Frida 会话在捕获完成前断开。', action: '确认微信仍在运行后重试，并检查断开原因。' },
+  FRIDA_SCRIPT_READ_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_SCRIPT_CREATE_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_SCRIPT_LOAD_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_SCRIPT_RUNTIME_FAILED: { title: '取钥脚本运行失败', cause: '取钥脚本在微信进程内运行或安装钩子时发生异常，具体阶段和原因见日志。', action: '检查当前 macOS / 微信版本与 Frida 兼容性，升级或重装原生 arm64 版 frida / frida-tools 后重试，或导出日志排查具体原因。' },
+  FRIDA_HOOK_FAILED: { title: '取钥钩子安装或运行失败', cause: '无法在微信进程内安装或执行密钥捕获钩子，具体原因见日志。', action: '检查当前 macOS / 微信版本与 Frida 兼容性，升级或重装原生 arm64 版 frida / frida-tools 后重试，或导出日志排查具体原因。' },
+  FRIDA_MESSAGE_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_SCRIPT_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_SCRIPT_WRITE_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_HARNESS_WRITE_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_PRIVATE_DIR_FAILED: { title: '取钥脚本阶段失败', cause: '取钥脚本读取、创建或执行未成功，具体阶段见日志。', action: '检查日志对应阶段、临时目录权限和 Frida 兼容性。' },
+  FRIDA_SPAWN_FAILED: { title: '取钥进程运行异常', cause: '取钥进程启动或进程间通信失败，具体阶段见日志。', action: '检查日志中的系统状态与运行环境后重试。' },
+  FRIDA_PYTHON_EXEC_FAILED: { title: '取钥进程运行异常', cause: '取钥进程启动或进程间通信失败，具体阶段见日志。', action: '检查日志中的系统状态与运行环境后重试。' },
+  FRIDA_PIPE_FAILED: { title: '取钥进程运行异常', cause: '取钥进程启动或进程间通信失败，具体阶段见日志。', action: '检查日志中的系统状态与运行环境后重试。' },
+  FRIDA_FORK_FAILED: { title: '取钥进程运行异常', cause: '取钥进程启动或进程间通信失败，具体阶段见日志。', action: '检查日志中的系统状态与运行环境后重试。' },
+  FRIDA_IO_FAILED: { title: '取钥进程运行异常', cause: '取钥进程启动或进程间通信失败，具体阶段见日志。', action: '检查日志中的系统状态与运行环境后重试。' },
+  FRIDA_WAIT_FAILED: { title: '取钥进程运行异常', cause: '取钥进程启动或进程间通信失败，具体阶段见日志。', action: '检查日志中的系统状态与运行环境后重试。' },
+  FRIDA_INPUT_FAILED: { title: '取钥进程运行异常', cause: '取钥进程启动或进程间通信失败，具体阶段见日志。', action: '检查日志中的系统状态与运行环境后重试。' },
+  FRIDA_TIMEOUT_HOOK_NOT_INSTALLED: { title: '取钥等待超时', cause: '等待期间未安装钩子、未收到候选或候选未通过验证。', action: '按日志中的具体阶段重试；需要捕获登录过程时，先开始取钥再登录自己的微信账号。' },
+  FRIDA_TIMEOUT_NO_CANDIDATE: { title: '取钥等待超时', cause: '等待期间未安装钩子、未收到候选或候选未通过验证。', action: '按日志中的具体阶段重试；需要捕获登录过程时，先开始取钥再登录自己的微信账号。' },
+  FRIDA_TIMEOUT_CANDIDATES_REJECTED: { title: '取钥等待超时', cause: '等待期间未安装钩子、未收到候选或候选未通过验证。', action: '按日志中的具体阶段重试；需要捕获登录过程时，先开始取钥再登录自己的微信账号。' },
   KEY_HELPER_FAILED: {
     title: '取钥组件运行失败',
     cause: '取钥组件没有返回可用结果。',
     action: '确认微信已登录该账号后重试；持续失败请重新安装完整的 WeFlow-Lite。'
   },
   KEY_HELPER_INTEGRITY_FAILED: {
-    title: '取钥组件运行失败',
-    cause: '取钥组件没有返回可用结果。',
-    action: '确认微信已登录该账号后重试；持续失败请重新安装完整的 WeFlow-Lite。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   KEY_HELPER_IO_FAILED: {
     title: '取钥所需的本机资源不可用',
@@ -310,46 +362,44 @@ const CATALOG: Record<string, Diagnosis> = {
     action: '重试一次；持续失败请重新安装完整的 WeFlow-Lite。'
   },
   KEY_RUNTIME_POLICY_REJECTED: {
-    title: '取钥组件的运行策略已拒绝',
-    cause: '组件的运行策略拒绝了本次取钥，通常是这一构建已过期或被撤回。',
-    action: '安装同一发行版本的最新完整 WeFlow-Lite；重试不能改变这个结果。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
-  // The security host names the guard class since xkey's policy detail; a
-  // host without it reports the plain code, which lists every likely cause.
   SECURITY_RUNTIME_POLICY_REJECTED: {
-    title: '安全组件拒绝运行',
-    cause: 'WeFlow-Lite 的安全组件在本机自检时拒绝运行。常见原因：系统时间不准；当前安装的构建已过期；装过更新的版本后又装回旧版；安全软件修改或隔离了安装目录中的程序文件；正在运行调试或分析工具。',
-    action: '先开启系统“自动设置时间”并核对时区；关闭调试、注入或抓包分析类工具；把 WeFlow-Lite 安装目录加入安全软件白名单并恢复被隔离的文件；然后用最新的完整安装包覆盖安装，不要装回旧版本。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   SECURITY_RUNTIME_POLICY_REJECTED_EXPIRED: {
-    title: '当前 WeFlow-Lite 构建已过期',
-    cause: '每个发行版本的安全组件只在发布后的有效期内运行，这一构建已超过有效期；系统时间被调快也会出现这种情况。',
-    action: '确认系统时间正确后，下载最新的完整安装包覆盖安装；重试不能改变这个结果。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   SECURITY_RUNTIME_POLICY_REJECTED_ROLLBACK: {
-    title: '检测到系统时间回拨',
-    cause: '本机时间早于安全组件上次记录的时间，通常是手动调慢了时钟或主板时钟异常。',
-    action: '开启系统“自动设置时间”并立即同步，然后重启 WeFlow-Lite；不要把时间调回过去。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   SECURITY_RUNTIME_POLICY_REJECTED_INTEGRITY: {
-    title: '安全组件的程序文件被改动',
-    cause: '安装目录中的程序文件与发布时不一致，通常是安全软件修改或隔离了文件，或者安装不完整。',
-    action: '把 WeFlow-Lite 安装目录加入安全软件白名单并恢复被隔离的文件，然后用最新的完整安装包重新安装。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   SECURITY_RUNTIME_POLICY_REJECTED_ANALYSIS: {
-    title: '检测到调试或分析工具',
-    cause: '安全组件发现本机正在运行调试器、注入或分析类工具，因此拒绝运行。',
-    action: '关闭调试器、内存修改/注入和抓包分析类工具后重启 WeFlow-Lite。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   SECURITY_RUNTIME_POLICY_REJECTED_STATE: {
-    title: '本机安全状态与当前版本不匹配',
-    cause: '本机记录的安全状态比当前构建新，常见于装过更新的版本后又装回旧版本；本机状态损坏也会出现。',
-    action: '安装最新的完整版 WeFlow-Lite，不要回退到旧版本；仍失败时复制错误码反馈。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   SECURITY_RUNTIME_POLICY_REJECTED_NOT_YET_EFFECTIVE: {
-    title: '当前构建尚未生效',
-    cause: '本机时间早于这一构建的生效时间，通常是系统时间被调慢或时区设置错误。',
-    action: '开启系统“自动设置时间”并核对时区，然后重启 WeFlow-Lite。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   NATIVE_HOST_START_FAILED: {
     title: 'Native 组件启动失败',
@@ -444,6 +494,41 @@ const CATALOG: Record<string, Diagnosis> = {
     cause: '连接组件在完成启动前退出，没有报告具体原因。',
     action: '点击“重试启动连接服务”；仍失败时把错误码反馈给开发；如能进入应用，可在 设置 › 关于与更新 › 运行日志 中开启记录后复现，并附上日志。'
   },
+  ENGINE_STOPPED: {
+    title: '连接服务已停止',
+    cause: '连接组件在完成启动前已停止或被外部程序（如安全软件或系统策略）提前结束。',
+    action: '点击“重试启动连接服务”；若安装目录被安全软件拦截，请先添加信任后再重启 WeFlow-Lite。'
+  },
+  ENGINE_START_FAILED: {
+    title: '连接服务启动失败',
+    cause: '桌面端无法启动或连接到本地连接组件。',
+    action: '点击“重试启动连接服务”；仍失败时请导出运行日志并反馈。'
+  },
+  ENGINE_HELLO_MISSING: {
+    title: '连接服务握手未完成',
+    cause: '连接组件已启动但未返回初始化握手响应。',
+    action: '点击“重试启动连接服务”；仍失败时退出并重新打开 WeFlow-Lite。'
+  },
+  ENGINE_REQUEST_FAILED: {
+    title: '连接服务请求失败',
+    cause: '发送给本地连接组件的请求未能成功执行。',
+    action: '重试一次；持续失败时重启 WeFlow-Lite。'
+  },
+  ENGINE_TRANSPORT_FAILED: {
+    title: '连接服务通信异常',
+    cause: '桌面端与本地连接组件之间的管道通信发生错误。',
+    action: '点击“重试启动连接服务”重新建立连接。'
+  },
+  ENGINE_TRUNCATED_FRAME: {
+    title: '连接服务消息不完整',
+    cause: '连接组件返回了被截断的通信帧，通常伴随组件异常退出。',
+    action: '点击“重试启动连接服务”；仍失败时请导出运行日志并反馈。'
+  },
+  ENGINE_RUNTIME_PATH_INVALID: {
+    title: '运行组件路径无效',
+    cause: '连接组件的工作目录或二进制路径不是有效的绝对路径。',
+    action: '请通过正常安装包重新安装并启动 WeFlow-Lite。'
+  },
   RUNTIME_DATA_DIR_UNWRITABLE: {
     title: '无法写入 WeFlow-Lite 数据目录',
     cause: 'WeFlow-Lite 的用户数据目录没有写入权限，或被其他程序占用/拦截。',
@@ -466,13 +551,13 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   LITE_RUNTIME_STARTUP_TIMEOUT: {
     title: '连接服务启动超时',
-    cause: '组件释放、校验和启动共用的 120 秒时间已用完。',
+    cause: '组件释放、校验和启动共用的 240 秒时间已用完。',
     action: '点击“重试启动连接服务”。如果仍超时，请导出日志。'
   },
   LITE_RUNTIME_COMPONENT_REJECTED: {
-    title: '运行组件校验或启动失败',
-    cause: '连接服务未能通过运行组件的检查。',
-    action: '导出日志并附上此错误码，以便定位失败的组件。'
+    title: '环境异常',
+    cause: '',
+    action: ''
   },
   ENGINE_NOT_STARTED: {
     title: '连接服务尚未启动',
@@ -493,6 +578,11 @@ const CATALOG: Record<string, Diagnosis> = {
     title: '检测过程异常',
     cause: '检测调用抛出了未分类错误。',
     action: '重新执行刚才的操作；仍失败时退出并重新打开 WeFlow-Lite。'
+  },
+  ONBOARDING_OPERATION_FAILED: {
+    title: '操作未完成',
+    cause: '当前操作返回了未分类错误。',
+    action: '重试一次；仍失败时退出并重新打开 WeFlow-Lite，或在设置中导出运行日志反馈。'
   },
   PROBE_FAILED: {
     title: '单项检测失败',
@@ -603,7 +693,54 @@ const CATALOG: Record<string, Diagnosis> = {
     title: '清除图片密钥失败',
     cause: '清除请求未得到确认。',
     action: '重试一次。'
+  },
+  RUNTIME_SESSION_REJECTED: {
+    title: '环境异常',
+    cause: '',
+    action: ''
+  },
+  JOINT_PROTECTION_REJECTED: {
+    title: '环境异常',
+    cause: '',
+    action: ''
   }
+}
+
+const ENVIRONMENT_ANOMALY: Diagnosis = {
+  title: '环境异常',
+  cause: '',
+  action: ''
+}
+
+const SECURITY_CHECK_CODES = new Set([
+  'KEY_HELPER_INTEGRITY_FAILED',
+  'KEY_RUNTIME_POLICY_REJECTED',
+  'SECURITY_RUNTIME_POLICY_REJECTED',
+  'SECURITY_RUNTIME_POLICY_REJECTED_EXPIRED',
+  'SECURITY_RUNTIME_POLICY_REJECTED_ROLLBACK',
+  'SECURITY_RUNTIME_POLICY_REJECTED_INTEGRITY',
+  'SECURITY_RUNTIME_POLICY_REJECTED_ANALYSIS',
+  'SECURITY_RUNTIME_POLICY_REJECTED_STATE',
+  'SECURITY_RUNTIME_POLICY_REJECTED_NOT_YET_EFFECTIVE',
+  'DATA_RUNTIME_POLICY_REJECTED',
+  'LITE_RUNTIME_COMPONENT_REJECTED',
+  'LITE_ASLR_STARTUP_REJECTED',
+  'LITE_RUNTIME_EXPIRED',
+  'LITE_SYSTEM_CLOCK_MISMATCH',
+  'LITE_CLOCK_ROLLBACK',
+  'RUNTIME_SESSION_REJECTED',
+  'JOINT_PROTECTION_REJECTED'
+])
+
+export function isSecurityCheckError(value: string): boolean {
+  const code = errorCodeFromMessage(value)
+  return SECURITY_CHECK_CODES.has(code)
+    || /^SECURITY_RUNTIME_POLICY_[A-Z0-9_-]+$/.test(code)
+    || /^DATA_RUNTIME_POLICY_[A-Z0-9_-]+$/.test(code)
+    || /^RUNTIME_PEER_[A-Z_]+$/.test(code)
+    || /^LITE_RUNTIME_PREPARE_[A-Z_]+$/.test(code)
+    || /^LITE_ONLINE_TIME_[A-Z_]+$/.test(code)
+    || /^APPLICATION_LICENSE_[A-Z_]+$/.test(code)
 }
 
 const FALLBACK: Diagnosis = {
@@ -613,11 +750,7 @@ const FALLBACK: Diagnosis = {
 }
 
 export function diagnose(code: string): Diagnosis {
-  if (/^RUNTIME_PEER_[A-Z_]+$/.test(errorCodeFromMessage(code))) return {
-    title: '无法验证连接组件',
-    cause: '运行组件的签名配置缺失、无效，或与当前应用版本不匹配。',
-    action: '请安装同一发行版本的完整 WeFlow-Lite 组件后重试。无需修改微信目录或密钥。'
-  }
+  if (isSecurityCheckError(code)) return ENVIRONMENT_ANOMALY
   return CATALOG[errorCodeFromMessage(code)] ?? FALLBACK
 }
 

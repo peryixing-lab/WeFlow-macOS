@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { diagnose, errorCodeFromMessage, isKnownErrorCode, publicDiagnosticCode } from './diagnostics.ts'
+import { diagnose, errorCodeFromMessage, isKnownErrorCode, isSecurityCheckError, publicDiagnosticCode } from './diagnostics.ts'
 
 describe('onboarding diagnostics catalog', () => {
   it('maps known codes to cause and single next action', () => {
@@ -29,15 +29,27 @@ describe('onboarding diagnostics catalog', () => {
 })
 
 describe('security runtime guard rejections', () => {
-  it('explains the plain host rejection and each guard class the host names', () => {
-    const plain = diagnose('Error: SECURITY_RUNTIME_POLICY_REJECTED')
-    assert.equal(plain.title, '安全组件拒绝运行')
-    for (const hint of ['系统时间', '过期', '旧版', '安全软件', '调试']) assert.ok(plain.cause.includes(hint), hint)
-    for (const reason of ['EXPIRED', 'ROLLBACK', 'INTEGRITY', 'ANALYSIS', 'STATE', 'NOT_YET_EFFECTIVE']) {
-      const code = `SECURITY_RUNTIME_POLICY_REJECTED_${reason}`
-      assert.equal(isKnownErrorCode(code), true, code)
-      assert.equal(publicDiagnosticCode(`Error: ${code}`), code)
-      assert.notEqual(diagnose(code).title, plain.title, code)
+  it('reduces all security check errors to 环境异常 without details or hints', () => {
+    const securityCodes = [
+      'SECURITY_RUNTIME_POLICY_REJECTED',
+      ...['EXPIRED', 'ROLLBACK', 'INTEGRITY', 'ANALYSIS', 'STATE', 'NOT_YET_EFFECTIVE'].map(
+        reason => `SECURITY_RUNTIME_POLICY_REJECTED_${reason}`
+      ),
+      'KEY_RUNTIME_POLICY_REJECTED',
+      'KEY_HELPER_INTEGRITY_FAILED',
+      'LITE_RUNTIME_COMPONENT_REJECTED',
+      'RUNTIME_SESSION_REJECTED',
+      'JOINT_PROTECTION_REJECTED',
+      'RUNTIME_PEER_SIGNATURE_INVALID'
+    ]
+    for (const code of securityCodes) {
+      assert.equal(isSecurityCheckError(`Error: ${code}`), true, code)
+      assert.equal(publicDiagnosticCode(`Error: ${code}`), code, code)
+      const result = diagnose(`Error: ${code}`)
+      assert.deepEqual(result, { title: '环境异常', cause: '', action: '' }, code)
+    }
+    for (const nonSecurity of ['ACCOUNT_HANDLE_NOT_OPEN', 'ENGINE_NOT_STARTED', 'ACCOUNT_KEY_REQUIRED']) {
+      assert.equal(isSecurityCheckError(nonSecurity), false, nonSecurity)
     }
   })
 })
@@ -65,7 +77,7 @@ describe('engine gate codes', () => {
     const diagnosis = diagnose('ACCOUNT_KEY_REQUIRED')
     assert.equal(diagnosis.title, '数据库密钥未导入')
     assert.ok(diagnosis.action.includes('验证并连接'))
-    for (const code of ['ACCOUNT_SOURCE_MISSING', 'ACCOUNT_SOURCE_UNAVAILABLE', 'ACCOUNT_SOURCE_ACCESS_DENIED', 'KEY_WORKER_BINARY_MISSING', 'NATIVE_VAULT_SEAL_FAILED', 'NATIVE_WECHAT_CAPTURE_TARGET_NOT_FOUND', 'NATIVE_WECHAT_CAPTURE_TARGET_AMBIGUOUS', 'NATIVE_WECHAT_CAPTURE_TARGET_ACCESS_DENIED', 'DATABASE_KEY_TARGET_INVALID', 'ACCOUNT_SCHEMA_PROBE_REQUIRED', 'ACCOUNT_SCHEMA_PROBE_FAILED', 'ACCOUNT_DISABLED', 'ACCOUNT_NATIVE_OPEN_FAILED', 'ACCOUNT_NATIVE_OPEN_KEY_REJECTED', 'ACCOUNT_NATIVE_OPEN_SOURCE_BUSY', 'ACCOUNT_NATIVE_OPEN_SOURCE_UNREADABLE', 'ACCOUNT_NATIVE_OPEN_SOURCE_UNAVAILABLE', 'ACCOUNT_NATIVE_OPEN_SOURCE_CHANGED', 'ACCOUNT_NATIVE_OPEN_BACKEND_UNAVAILABLE', 'ACCOUNT_NATIVE_OPEN_SCHEMA_UNSUPPORTED', 'ACCOUNT_NATIVE_OPEN_VAULT_UNAVAILABLE', 'KEY_PROVIDER_AUTH_FAILED', 'ACCOUNT_SOURCE_IDENTITY_INVALID', 'DATABASE_KEY_CHECK_FAILED', 'MACOS_SIP_PROTECTED', 'MACOS_ADMIN_AUTH_CANCELED', 'MACOS_LLDB_UNAVAILABLE', 'MACOS_LLDB_ATTACH_FAILED', 'KEY_ACQUISITION_UNSUPPORTED']) {
+    for (const code of ['ACCOUNT_SOURCE_MISSING', 'ACCOUNT_SOURCE_UNAVAILABLE', 'ACCOUNT_SOURCE_ACCESS_DENIED', 'KEY_WORKER_BINARY_MISSING', 'NATIVE_VAULT_SEAL_FAILED', 'NATIVE_VAULT_KEY_PROVIDER_INVALID', 'NATIVE_WECHAT_CAPTURE_TARGET_NOT_FOUND', 'NATIVE_WECHAT_CAPTURE_TARGET_AMBIGUOUS', 'NATIVE_WECHAT_CAPTURE_TARGET_ACCESS_DENIED', 'DATABASE_KEY_TARGET_INVALID', 'ACCOUNT_SCHEMA_PROBE_REQUIRED', 'ACCOUNT_SCHEMA_PROBE_FAILED', 'ACCOUNT_DISABLED', 'ACCOUNT_NATIVE_OPEN_FAILED', 'ACCOUNT_NATIVE_OPEN_KEY_REJECTED', 'ACCOUNT_NATIVE_OPEN_SOURCE_BUSY', 'ACCOUNT_NATIVE_OPEN_SOURCE_UNREADABLE', 'ACCOUNT_NATIVE_OPEN_SOURCE_UNAVAILABLE', 'ACCOUNT_NATIVE_OPEN_SOURCE_CHANGED', 'ACCOUNT_NATIVE_OPEN_BACKEND_UNAVAILABLE', 'ACCOUNT_NATIVE_OPEN_SCHEMA_UNSUPPORTED', 'ACCOUNT_NATIVE_OPEN_VAULT_UNAVAILABLE', 'KEY_PROVIDER_AUTH_FAILED', 'ACCOUNT_SOURCE_IDENTITY_INVALID', 'DATABASE_KEY_CHECK_FAILED', 'ENGINE_STOPPED', 'ENGINE_START_FAILED', 'ENGINE_HELLO_MISSING', 'ENGINE_REQUEST_FAILED', 'ENGINE_TRANSPORT_FAILED', 'ENGINE_TRUNCATED_FRAME', 'ENGINE_RUNTIME_PATH_INVALID', 'ONBOARDING_OPERATION_FAILED', 'MACOS_SIP_PROTECTED', 'MACOS_ADMIN_AUTH_CANCELED', 'MACOS_LLDB_UNAVAILABLE', 'MACOS_LLDB_ATTACH_FAILED', 'KEY_ACQUISITION_UNSUPPORTED']) {
       assert.equal(isKnownErrorCode(code), true, code)
     }
     const sip = diagnose('MACOS_SIP_PROTECTED')

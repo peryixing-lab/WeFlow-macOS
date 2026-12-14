@@ -88,6 +88,8 @@ pub struct ConversationRow {
     pub official_account_kind: i32,
     pub unread_count: Option<u32>,
     pub is_muted: Option<bool>,
+    pub remark: Option<String>,
+    pub nickname: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1258,6 +1260,12 @@ fn discover_conversations_from_message_dbs(
             Some("enterprise") => 3,
             _ => 0,
         };
+        let remark = contact
+            .map(|c| c.remark.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let nickname = contact
+            .map(|c| c.nickname.trim().to_string())
+            .filter(|s| !s.is_empty());
         items.push(ConversationRow {
             id: username,
             kind,
@@ -1271,6 +1279,8 @@ fn discover_conversations_from_message_dbs(
             official_account_kind: official_kind,
             unread_count: Some(0),
             is_muted: Some(false),
+            remark,
+            nickname,
         });
     }
     items.sort_by(|a, b| {
@@ -1386,6 +1396,13 @@ pub fn read_conversations_all(
         let is_pinned = sort_ms > last_ms && sort_ms > 0;
         let is_muted = (status & 0x01) != 0 || (status & 0x04) != 0;
 
+        let remark = contact
+            .map(|c| c.remark.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let nickname = contact
+            .map(|c| c.nickname.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         items.push(ConversationRow {
             id: username,
             kind,
@@ -1399,6 +1416,8 @@ pub fn read_conversations_all(
             official_account_kind: official_kind,
             unread_count: Some(unread.max(0) as u32),
             is_muted: Some(is_muted),
+            remark,
+            nickname,
         });
     }
 

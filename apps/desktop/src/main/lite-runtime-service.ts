@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import { isLiteRuntimeFileFailure, isNativeReference } from '../../../../contracts/security/lite-startup.ts'
 import { runtimePreparationDiagnosticCode, runtimePreparationPhaseCode } from '../shared/diagnostic-code.ts'
-import { retryRuntimeFileAccess, runtimeFileFailureCode } from './runtime-startup.ts'
+import { engineExitCode, retryRuntimeFileAccess, runtimeFileFailureCode } from './runtime-startup.ts'
 import { nativeStartupDetail, STARTUP_DETAIL_ENV, type StartupObservation } from './startup-diagnostics.ts'
 
 export type RuntimeInitialization =
@@ -44,6 +44,12 @@ const watchReady = watchDiagnostic({ outcome: 'ready', stage: 'startup', code: '
 const runtimeExecutableName = process.platform === 'win32' ? 'weflow-lite-runtime-release.exe' : 'weflow-lite-runtime-release'
 const rejectedCode = 'LITE_RUNTIME_COMPONENT_REJECTED'
 
+function isSupportedLiteHost(): boolean {
+  return (process.platform === 'win32' && process.arch === 'x64') ||
+    (process.platform === 'darwin' && (process.arch === 'arm64' || process.arch === 'x64')) ||
+    (process.platform === 'linux' && process.arch === 'x64')
+}
+
 function runtimeFailure(error?: unknown): Error {
   const code = error instanceof Error ? error.message : undefined
   return Error(runtimeFileFailureCode(error) ?? (isLiteRuntimeFileFailure(code) || isNativeReference(code) ? code : rejectedCode))
@@ -67,9 +73,7 @@ export async function withRuntimeReleaseExecutable<T>(
 ): Promise<Awaited<T>> {
   let executable: string
   try {
-    const supported = (process.platform === 'win32' && process.arch === 'x64')
-      || (process.platform === 'darwin' && (process.arch === 'arm64' || process.arch === 'x64'))
-    if (!supported || !isAbsolute(resources)) {
+    if (!isSupportedLiteHost() || !isAbsolute(resources)) {
       throw Error(rejectedCode)
     }
     executable = join(resources, 'runtime-payload', runtimeExecutableName)
@@ -191,17 +195,20 @@ export function launchRuntimeWithExecutable(
   }
   signal.addEventListener('abort', cancel, { once: true })
   child.on('error', error => fail(new Error(runtimeFileFailureCode(error) ?? 'ENGINE_SPAWN_FAILED'), true))
-  child.once('exit', () => {
+  const exitFailureCode = (code: number | null, sig: NodeJS.Signals | null): string =>
+    !sig && (code === null || code === 0) ? 'ENGINE_STOPPED' : engineExitCode(code, sig)
+  child.once('exit', (code, sig) => {
     exited = true
     clearImmediate(settleReady)
     if (failure || signal.aborted) return
     events.exited()
-    drainExit = setTimeout(() => fail(new Error('ENGINE_STOPPED'), false, nativePhase ?? undefined), 250)
+    const errorCode = exitFailureCode(code, sig)
+    drainExit = setTimeout(() => fail(new Error(errorCode), false, nativePhase ?? undefined), 250)
   })
-  child.once('close', () => {
+  child.once('close', (code, sig) => {
     clearTimeout(finishChild)
     signal.removeEventListener('abort', cancel)
-    fail(new Error('ENGINE_STOPPED'), false, nativePhase ?? undefined)
+    fail(new Error(exitFailureCode(code, sig)), false, nativePhase ?? undefined)
   })
   boundedRuntimeLines(child.stderr, line => {
     const status = runtimeInitialization(line.trim())

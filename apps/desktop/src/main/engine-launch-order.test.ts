@@ -119,7 +119,8 @@ test('the Engine launches zero-arg runtime supervisor, waits for ACK before Hell
     }
   }
   try {
-    for (const leaf of ['alpha-engine.exe', 'alpha-data-host.exe', `alpha-security-host${process.platform === 'win32' ? '.exe' : ''}`]) {
+    const exeExt = process.platform === 'win32' ? '.exe' : ''
+    for (const leaf of [`alpha-engine${exeExt}`, `alpha-data-host${exeExt}`, `alpha-security-host${exeExt}`]) {
       writeFileSync(join(root, leaf), 'synthetic')
     }
     const { EngineClient } = await import('./engine-client.ts')
@@ -189,7 +190,7 @@ test('the Engine launches zero-arg runtime supervisor, waits for ACK before Hell
         if (failure === 'exit with ACK') { activeProcess?.stderr.write(ack); activeProcess?.exit(1) }
         if (failure === 'denial with ACK') { activeProcess?.stderr.write(ack); activeProcess?.stderr.write(deny) }
         if (failure === 'cancelled') await client.stop()
-        if (failure === 'timeout') sub.mock.timers.tick(120_000)
+        if (failure === 'timeout') sub.mock.timers.tick(240_000)
         const result = await start
         assert.equal(result.state, 'unavailable')
         if (failure === 'timeout') assert.equal(result.errorCode, LITE_RUNTIME_STARTUP_TIMEOUT)

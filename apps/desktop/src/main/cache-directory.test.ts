@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { CacheDirectory } from './cache-directory.ts'
 
 async function fixture(run: (root: string, parent: string) => Promise<void>) {
-  const base = await mkdtemp(join(await realpath(tmpdir()), 'alpha-cache-directory-'))
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'alpha-cache-directory-')))
   const root = join(base, 'userData'), parent = join(base, 'destination')
   await mkdir(root); await mkdir(parent)
   try { await run(root, parent) } finally { await rm(base, { recursive: true, force: true }) }

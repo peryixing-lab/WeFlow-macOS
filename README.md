@@ -183,7 +183,7 @@ npm run dev
 npm run package
 ```
 
-打包产物位于 `apps/desktop/release-lite/`（包含 `WeFlow-Lite-1.1.0-arm64.dmg`、`WeFlow-Lite-1.1.0-arm64.zip` 与 `mac-arm64/WeFlow-Lite.app`）。
+打包产物位于 `apps/desktop/release-lite/`（包含 `WeFlow-Lite-1.5.0-arm64.dmg`、`WeFlow-Lite-1.5.0-arm64.zip` 与 `mac-arm64/WeFlow-Lite.app`）。
 
 表情图像为可选本地资源，详情参见 [表情资源说明](apps/desktop/src/renderer/public/wxemoji/NOTICE.md)。
 

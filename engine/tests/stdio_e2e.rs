@@ -134,7 +134,7 @@ fn test_subprocess_stdio_protobuf_roundtrip() {
         1,
         engine_client_frame::Request::Hello(HelloRequest {
             protocol: Some(ProtocolVersion { major: 1, minor: 0 }),
-            desktop_version: "1.1.0".to_string(),
+            desktop_version: "1.5.0".to_string(),
             desktop_build_id: "e2e".to_string(),
             client_nonce: vec![1, 2, 3],
             bootstrap_proof: Vec::new(),
@@ -187,6 +187,8 @@ fn test_subprocess_stdio_protobuf_roundtrip() {
     };
     assert_eq!(lc.items.len(), 1);
     assert_eq!(lc.items[0].display_name, "Bob Remark");
+    assert_eq!(lc.items[0].remark.as_deref(), Some("Bob Remark"));
+    assert_eq!(lc.items[0].nickname.as_deref(), Some("Bob"));
 
     let cap = send_recv(
         5,

@@ -42,18 +42,17 @@ test('a Lite profile that redirects into another product is refused before Elect
   assert.equal(paths.size, 0)
 }))
 
-test('POSIX profiles allow Chromium Singleton lock symlinks while rejecting other symlinks', { skip: process.platform === 'win32' }, () => fixture(async (base, paths) => {
+test('Unix Chromium ProcessSingleton symlinks are permitted while arbitrary profile symlinks stay refused', () => fixture(async (base, paths) => {
   const lite = join(base, 'WeFlow-Lite')
   await mkdir(lite)
-  await symlink('host-1234', join(lite, 'SingletonLock'))
-  await symlink('9876543210', join(lite, 'SingletonCookie'))
-  await symlink(join(base, 'SingletonSocket'), join(lite, 'SingletonSocket'))
-
-  assert.equal(configureApplicationUserData(electron(base, paths)), lite)
-  assert.deepEqual([...paths.values()], [lite, lite])
-
-  const outside = join(base, 'outside')
-  await mkdir(outside)
-  await symlink(outside, join(lite, 'vault'))
+  if (process.platform !== 'win32') {
+    await symlink('host.local-12345', join(lite, 'SingletonLock'))
+    await symlink('9876543210', join(lite, 'SingletonCookie'))
+    await symlink('/tmp/scoped_dir_test/SingletonSocket', join(lite, 'SingletonSocket'))
+    assert.equal(configureApplicationUserData(electron(base, paths)), lite)
+  }
+  const decoy = join(base, 'decoy.db')
+  await writeFile(decoy, 'decoy')
+  await symlink(decoy, join(lite, 'weflow-lite-meta.db'))
   assert.throws(() => configureApplicationUserData(electron(base, new Map())), /LITE_PROFILE_STORAGE_REDIRECTED/)
 }))

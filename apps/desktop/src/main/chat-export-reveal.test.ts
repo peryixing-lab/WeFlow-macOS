@@ -7,7 +7,7 @@ import { revealChatExportDirectory } from './chat-export-reveal.ts'
 
 const run = '11111111-1111-4111-8111-111111111111'
 async function fixture(work: (root: string) => Promise<void>) {
-  const root = await mkdtemp(join(await realpath(tmpdir()), 'alpha-export-reveal-test-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'alpha-export-reveal-test-')))
   try { await work(root) } finally { await rm(root, { recursive: true, force: true }) }
 }
 
