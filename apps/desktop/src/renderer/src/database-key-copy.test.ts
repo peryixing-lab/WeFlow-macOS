@@ -11,20 +11,15 @@ describe('database key copy by platform', () => {
     assert.equal(isMacDatabaseKeyFlow('win32'), false)
   })
 
-  it('guides macOS users through one-time SIP debug relaxation without broken codesign instructions', () => {
+  it('tells macOS users to start logged out, authorize, then log in', () => {
     const copy = autoDatabaseKeyCopy('darwin')
     assert.ok(copy.steps && copy.steps.length === 4)
-    assert.match(copy.steps[0], /SIP/)
-    assert.match(copy.steps[1], /登录/)
-    assert.match(copy.steps[2], /点击“连接微信”/)
-    assert.match(copy.steps[2], /Mac 登录密码/)
-    assert.match(copy.steps[3], /重启微信|自动登录/)
-    assert.match(copy.steps[3], /无需操作微信/)
+    assert.match(copy.steps[0], /未登录|退出登录/)
+    assert.match(copy.steps[1], /点击“连接微信”/)
+    assert.match(copy.steps[1], /Mac 登录密码/)
+    assert.match(copy.steps[2], /在微信中登录该账号/)
     assert.match(copy.busy, /系统授权/)
-    assert.match(copy.busy, /重启微信/)
-    assert.match(copy.hint, /SIP/)
-    assert.match(copy.hint, /WEFLOW_NO_WECHAT_RESTART/)
-    assert.doesNotMatch(JSON.stringify(copy), /codesign|重签/)
+    assert.doesNotMatch(copy.hint, /保持电脑版微信登录/)
   })
 
   it('gives macOS the 300 second budget and leaves other platforms unchanged', () => {

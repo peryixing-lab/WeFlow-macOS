@@ -209,9 +209,7 @@ export function OnboardingWizard({ onComplete, onCancel }: Props) {
                   {detected.length > 0 ? <OnboardingAccountList choices={detected}
                     value={selectedDetected?.value ?? null}
                     onChange={path => { changeSource(path); setSourcePanel(null) }} />
-                    : platform === 'darwin' && detection?.diagnostics.some(code => code === 'SOURCE_DIRECTORY_ACCESS_DENIED' || code === 'SOURCE_DIRECTORY_UNREADABLE')
-                      ? <p className="setup-note" role="status">macOS 拒绝访问微信数据目录（未关闭 SIP 时需要系统授权）：请前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”（或“文件与文件夹 → 来自其他 App 的数据”）添加并开启 WeFlow-Lite，再点击“重新检测”或手动选择目录。</p>
-                      : <p className="setup-note">未检测到账号，请选择数据目录。</p>}
+                    : <p className="setup-note">未检测到账号，请选择数据目录。</p>}
                 </div>
                 {!selectedSource && directoryField}
                 <div className="setup-source-options" aria-label="其他连接方式">
@@ -243,7 +241,6 @@ export function OnboardingWizard({ onComplete, onCancel }: Props) {
             </div>)}
             <footer className="setup-footer">
               <button className="setup-button primary" data-setup-action="primary" type="button" disabled={connected ? controlsBusy : connectDisabled} onClick={() => { if (connected) complete(); else void connect() }}>{busy ? '连接中…' : connected ? '进入 WeFlow-Lite' : manual ? '验证并连接' : '连接微信'}</button>
-              {!connected && !manual && platform === 'darwin' && (Boolean(onCancel) || accounts.length > 0) && <button className="setup-button" type="button" disabled={connectDisabled} onClick={() => void connect(true)}>补充历史分片密钥</button>}
               {onCancel && <button className="setup-button quiet" type="button" disabled={controlsBusy} onClick={() => onCancel?.()}>返回应用</button>}
             </footer>
           </div>

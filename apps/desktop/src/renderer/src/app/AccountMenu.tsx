@@ -77,9 +77,6 @@ export function AccountMenu() {
           onClick={() => choose(() => setImageKeyRaise(value => value + 1))}>
           <KeyRound size={16} /><span className="app-account-menu-copy">图片密钥设置</span>
         </button>
-        {hasRemoteAccount && onOpenOnboarding && <button type="button" role="menuitem" disabled={switchingAccount} onClick={() => choose(() => onOpenOnboarding?.())}>
-          <RefreshCw size={16} /><span className="app-account-menu-copy">补充历史聊天密钥</span>
-        </button>}
         <button type="button" role="menuitem" disabled={!onOpenOnboarding || switchingAccount} onClick={() => choose(() => onOpenOnboarding?.())}>
           <Plus size={16} /><span className="app-account-menu-copy">添加账号</span>
         </button>

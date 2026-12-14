@@ -14,18 +14,8 @@ describe('database key progress text', () => {
   it('maps each stable step to user text and never shows the raw key', () => {
     assert.match(databaseKeyProgressText('key.progress.waiting_for_login', 'darwin'), /在电脑版微信中登录该账号/)
     assert.match(databaseKeyProgressText('key.progress.admin_authorization', 'darwin'), /Mac 登录密码/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_attaching', 'darwin'), /挂载微信进程/)
-    assert.match(databaseKeyProgressText('key.progress.restarting_wechat', 'darwin'), /正在重启微信/)
-    assert.match(databaseKeyProgressText('key.progress.restarting_wechat', 'darwin'), /无需操作微信/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_capturing', 'darwin'), /正在捕获数据库密钥/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_capturing_passive', 'darwin'), /派生全部数据库密钥/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_capturing_shards:1:7', 'darwin'), /1\/7/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_capturing_shards:1:7', 'darwin'), /派生其余分片密钥/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_capturing_shards:7:7', 'darwin'), /7\/7/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_capturing_shards:7:7', 'darwin'), /已集齐/)
-    assert.match(databaseKeyProgressText('key.progress.lldb_capturing_partial', 'darwin'), /正在补扫缺失的数据库密钥/)
     assert.equal(databaseKeyProgressText('key.progress.verifying', 'win32'), '正在验证密钥…')
-    for (const key of ['key.progress.discovering', 'key.progress.scanning', 'key.progress.restarting_wechat', 'key.progress.lldb_attaching', 'key.progress.lldb_capturing', 'key.progress.lldb_capturing_passive', 'key.progress.lldb_capturing_shards:2:7', 'key.progress.lldb_capturing_partial', 'key.progress.sealing', 'key.progress.completed', 'key.unknown']) {
+    for (const key of ['key.progress.discovering', 'key.progress.scanning', 'key.progress.sealing', 'key.progress.completed', 'key.unknown']) {
       assert.doesNotMatch(databaseKeyProgressText(key, 'darwin'), /key\./)
     }
   })

@@ -25,9 +25,6 @@ const nativeIO: DiscoveryIO = { lstat, realpath, opendir, open }
 
 function diagnostic(error: unknown): string {
   if (error instanceof Error && /^SOURCE_[A-Z_]+$/.test(error.message)) return error.message
-  if (error && typeof error === 'object' && 'code' in error && ['EPERM', 'EACCES'].includes(String(error.code))) {
-    return 'SOURCE_DIRECTORY_ACCESS_DENIED'
-  }
   return 'SOURCE_DIRECTORY_UNREADABLE'
 }
 function missing(error: unknown): boolean {

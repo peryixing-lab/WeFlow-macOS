@@ -37,27 +37,24 @@ function runAsync(command, args, { env, stdio = 'inherit', lowPriority = false }
   })
 }
 
-function checkRuntimeReleaseBinary(executable, requireExecBit = false) {
+function checkRuntimeReleaseBinary(executable) {
   const info = lstatSync(executable)
   if (!info.isFile() || info.isSymbolicLink() || info.size < 1) {
     throw new Error(`Invalid Lite runtime executable at ${executable}`)
-  }
-  if (requireExecBit && (info.mode & 0o111) === 0) {
-    throw new Error(`Lite runtime executable is not executable: ${executable}`)
   }
 }
 
 function packageCommandForHost() {
   if (process.platform === 'win32' && process.arch === 'x64') {
-    return { script: 'package:windows', executable: 'weflow-lite-runtime-release.exe', requireExecBit: false }
+    return { script: 'package:windows', executable: 'weflow-lite-runtime-release.exe' }
   }
-  if (process.platform === 'darwin' && (process.arch === 'arm64' || process.arch === 'x64')) {
-    return { script: 'package:macos', executable: 'weflow-lite-runtime-release', requireExecBit: true }
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    return { script: 'package:macos', executable: 'weflow-lite-runtime-release' }
   }
   if (process.platform === 'linux' && process.arch === 'x64') {
-    return { script: 'package:linux', executable: 'weflow-lite-runtime-release', requireExecBit: true }
+    return { script: 'package:linux', executable: 'weflow-lite-runtime-release' }
   }
-  throw new Error('The Lite resource build supports Windows x64, macOS arm64/x64, and Linux x64')
+  throw new Error('The Lite resource build supports Windows x64, macOS ARM64, and Linux x64')
 }
 
 const hostConfig = packageCommandForHost()
@@ -68,7 +65,7 @@ const verifierExecutable = join(resources, hostConfig.executable)
 const mode = process.argv[2]
 if (process.argv.length !== 3 || !['dev', 'package'].includes(mode)) throw new Error('Expected dev or package')
 try {
-  checkRuntimeReleaseBinary(verifierExecutable, hostConfig.requireExecBit)
+  checkRuntimeReleaseBinary(verifierExecutable)
 } catch (error) {
   throw new Error(`Install the verified Lite runtime payload in ${resources}`, { cause: error })
 }

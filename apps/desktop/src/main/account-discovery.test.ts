@@ -267,18 +267,3 @@ test('renderer exposes only no-argument detection and an explicit system directo
   assert.match(wizard, /id="database-key-help"/)
   assert.doesNotMatch(wizard, /function EnvironmentStep|function IntegrationsStep/)
 })
-
-test('reports SOURCE_DIRECTORY_ACCESS_DENIED when macOS TCC blocks container access with EPERM', async () => {
-  await fixture(async (_root, context) => {
-    const blocked = Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
-    const result = await detectAccountDataSources(context, {
-      ...fs,
-      realpath: (async (target: Parameters<typeof fs.realpath>[0], options?: Parameters<typeof fs.realpath>[1]) => {
-        if (String(target).includes('xwechat_files')) throw blocked
-        return fs.realpath(target, options)
-      }) as typeof fs.realpath
-    })
-    assert.equal(result.candidates.length, 0)
-    assert.ok(result.diagnostics.includes('SOURCE_DIRECTORY_ACCESS_DENIED'))
-  })
-})

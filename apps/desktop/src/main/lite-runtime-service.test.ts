@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -37,7 +37,6 @@ function serviceFixture(t: TestContext) {
   mkdirSync(payload, { recursive: true })
   mkdirSync(profile, { recursive: true })
   writeFileSync(executable, 'synthetic runtime executable')
-  if (process.platform !== 'win32') chmodSync(executable, 0o755)
   return { root, resources, payload, executable, profile }
 }
 
@@ -336,25 +335,4 @@ test('non-zero and crash pre-ready exits preserve classified engineExitCode inst
     await assert.rejects(runtime.ready, new RegExp(expectedCode))
     assert.deepEqual(failures, [expectedCode])
   }
-})
-
-test('macOS resolves weflow-lite-runtime-release and requires executable permission', { skip: process.platform !== 'darwin' }, async t => {
-  const temp = realpathSync(tmpdir())
-  const root = mkdtempSync(join(temp, 'weflow-macos-runtime-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  const resources = join(root, 'resources')
-  const payload = join(resources, 'runtime-payload')
-  const executable = join(payload, 'weflow-lite-runtime-release')
-  mkdirSync(payload, { recursive: true })
-  writeFileSync(executable, '#!/bin/sh\necho ok\n')
-  chmodSync(executable, 0o644)
-
-  await assert.rejects(
-    withRuntimeReleaseExecutable(resources, undefined, resolved => resolved),
-    rejected
-  )
-
-  chmodSync(executable, 0o755)
-  const resolved = await withRuntimeReleaseExecutable(resources, undefined, value => value)
-  assert.equal(resolved, executable)
 })

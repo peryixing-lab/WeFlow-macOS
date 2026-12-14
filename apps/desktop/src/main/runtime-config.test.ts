@@ -7,7 +7,6 @@ import { describe, it } from 'node:test'
 
 import {
   computeN6fShellBindingDigest,
-  hasDesktopN6fTrustLayout,
   prepareRuntimeEnvironment,
   readAsarHeaderSha256,
   resolveDesktopN6fEnvironment,
@@ -236,14 +235,10 @@ it('computes N6f shell binding digests for packaged runtime-payload layout witho
     await writeFile(join(resources, 'app.asar'), Buffer.concat([sizeBuf, headerBuf, Buffer.from('{}')]))
 
     // Missing both trust layouts when packaged/app.asar present must fail closed
-    assert.equal(hasDesktopN6fTrustLayout({ resourcesRoot: resources }), false)
     assert.throws(
       () => resolveDesktopN6fEnvironment({ resourcesRoot: resources, isPackaged: true }),
       /AVM_TAMPER_SHELL_BINDING/
     )
-    const openEnv = runtimeEnvironment(root, join(root, 'host'), join(root, 'open-data'), { ALPHA_NATIVE_VAULT_KEY_PROVIDER: 'file' })
-    await prepareRuntimeEnvironment(openEnv, { resourcesRoot: resources, isPackaged: true, requireTrustLayout: false })
-    assert.equal(openEnv.ALPHA_N6F_SHELL_DIGEST_HEX, undefined)
 
     const encodePayload = (obj: unknown) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url')
     const makeCaller = (releaseHash: string) => ({
@@ -263,7 +258,6 @@ it('computes N6f shell binding digests for packaged runtime-payload layout witho
     await writeFile(join(payloadDir, 'caller.json'), JSON.stringify(makeCaller('a'.repeat(64))))
     await writeFile(join(canonicalDir, 'canonical-set.json'), JSON.stringify(makeCanonical('b'.repeat(64))))
     await writeFile(join(canonicalDir, 'peer-state.dat.sealed'), Buffer.from('sealed-peer-manifest-v1'))
-    assert.equal(hasDesktopN6fTrustLayout({ resourcesRoot: resources }), true)
 
     const n6f1 = resolveDesktopN6fEnvironment({ resourcesRoot: resources, isPackaged: true })
     assert.match(n6f1.ALPHA_N6F_SHELL_DIGEST_HEX!, /^[0-9a-f]{64}$/)

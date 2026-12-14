@@ -46,7 +46,7 @@ const rejectedCode = 'LITE_RUNTIME_COMPONENT_REJECTED'
 
 function isSupportedLiteHost(): boolean {
   return (process.platform === 'win32' && process.arch === 'x64') ||
-    (process.platform === 'darwin' && (process.arch === 'arm64' || process.arch === 'x64')) ||
+    (process.platform === 'darwin' && process.arch === 'arm64') ||
     (process.platform === 'linux' && process.arch === 'x64')
 }
 
@@ -80,7 +80,6 @@ export async function withRuntimeReleaseExecutable<T>(
     await retryRuntimeFileAccess(async () => {
       const info = lstatSync(executable)
       if (!info.isFile() || info.isSymbolicLink() || info.size < 1) throw Error(rejectedCode)
-      if (process.platform !== 'win32' && (info.mode & 0o111) === 0) throw Error(rejectedCode)
     }, signal)
   } catch (error) {
     signal?.throwIfAborted()

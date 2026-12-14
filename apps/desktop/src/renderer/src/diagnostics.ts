@@ -41,8 +41,8 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   ACCOUNT_SOURCE_ACCESS_DENIED: {
     title: '系统不允许读取微信数据',
-    cause: '数据库文件存在，但系统拒绝 WeFlow-Lite 读取（macOS 开启 SIP 时未授予容器或完全磁盘访问权限也会触发）。',
-    action: '在 macOS 请前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”添加并开启 WeFlow-Lite 后重启；或检查当前系统用户对微信数据目录的读取权限。'
+    cause: '数据库文件存在，但系统拒绝 WeFlow-Lite 读取。',
+    action: '检查当前系统用户对微信数据目录的读取权限后重启 WeFlow-Lite。'
   },
   KEY_WORKER_BINARY_MISSING: {
     title: '取钥组件缺失',
@@ -86,8 +86,8 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   ACCOUNT_NATIVE_OPEN_SOURCE_UNREADABLE: {
     title: '数据库文件无法读取',
-    cause: '系统拒绝读取数据库文件：权限不足（macOS 未授予完全磁盘访问权限）、文件只读或磁盘读写错误。',
-    action: '在 macOS 请先前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”添加并开启 WeFlow-Lite 后重启；或确认磁盘与目录权限正常后重试。'
+    cause: '系统拒绝读取数据库文件：权限不足、文件只读或磁盘读写错误。',
+    action: '确认 WeFlow-Lite 对微信数据目录有读取权限（不要以不同权限运行），检查磁盘后重试。'
   },
   ACCOUNT_NATIVE_OPEN_SOURCE_UNAVAILABLE: {
     title: '数据库文件不可用',
@@ -169,31 +169,6 @@ const CATALOG: Record<string, Diagnosis> = {
     cause: '扫描完成但没有密钥能打开该账号的数据库：微信可能刚重启或未登录目标账号。',
     action: '确认目标微信已登录并停留在前台后重试；或改用手工密钥。'
   },
-  MACOS_SIP_PROTECTED: {
-    title: '系统 SIP 阻止了首次密钥提取',
-    cause: 'macOS 开启 SIP 时内核会拦截 task_for_pid 与 lldb 挂载；且 WeChat 4.1+/4.2+ 校验官方签名（5A4RE8SF68）与沙盒容器归属，无法通过 codesign 本地重签绕过。',
-    action: '请进入恢复模式执行 csrutil enable --without debug（或 csrutil disable），重启进入系统后点击“连接微信”提取一次密钥；保存后即可回恢复模式执行 csrutil enable 重新开启完整 SIP 日常使用。'
-  },
-  MACOS_ADMIN_AUTH_CANCELED: {
-    title: '已取消管理员授权',
-    cause: '系统管理员密码授权框被取消，无法读取微信进程内存。',
-    action: '点击“连接微信”重试，并在弹出的系统授权框中输入 Mac 登录密码。'
-  },
-  MACOS_LLDB_UNAVAILABLE: {
-    title: '缺少系统调试工具 lldb',
-    cause: 'WeChat 4.1.10+ / 4.2+ 在 macOS 上不再缓存明文密钥字面量，需要借助系统的 /usr/bin/lldb 拦截 CommonCrypto 函数读取数据库密钥。',
-    action: '请在终端运行 xcode-select --install 安装 Xcode Command Line Tools 后重新点击“连接微信”。'
-  },
-  MACOS_LLDB_ATTACH_FAILED: {
-    title: 'lldb 挂载微信进程失败',
-    cause: '无法通过 lldb 挂载当前微信进程或设置 CommonCrypto 断点，常见于 SIP 调试限制未关闭或调试权限受限（WeChat 4.1+/4.2+ 不支持 codesign 重签绕过）。',
-    action: '请确认已在恢复模式执行 csrutil enable --without debug（或 csrutil disable），并在系统提示中输入管理员密码后重试；取钥保存后即可恢复完整 SIP。'
-  },
-  KEY_ACQUISITION_UNSUPPORTED: {
-    title: '当前环境不支持自动获取密钥',
-    cause: '未能自动提取数据库密钥，且目录中未找到 all_keys.json / keys.json。',
-    action: '首次提取请在恢复模式临时关闭 SIP 调试限制并登录微信后重试（保存后可恢复完整 SIP），或放入 all_keys.json / 手工输入 64 位密钥。'
-  },
   KEY_VAULT_SEAL_FAILED: {
     title: '密钥保存失败',
     cause: '取到的密钥无法加密写入本机保险库。',
@@ -225,24 +200,9 @@ const CATALOG: Record<string, Diagnosis> = {
     action: '重试一次；持续失败改用手工密钥。'
   },
   KEY_CAPTURE_TIMEOUT: {
-    title: '未能捕获到数据库密钥',
-    cause: '等待时间内没有捕获到有效密钥；常见于重启微信后它没有自动登录（停留在扫码/登录界面），或微信版本不在支持范围。',
-    action: '确认微信已登录且开启自动登录后重试；也可以关闭自动重启（WEFLOW_NO_WECHAT_RESTART=1）后在微信中手动搜索一次。'
-  },
-  KEY_CAPTURE_INCOMPLETE: {
-    title: '未能提取全部数据库密钥',
-    cause: '自动重启抓取只拿到了部分数据库密钥（例如微信启动瞬间没有完成全部密钥派生，或微信没有自动登录）。',
-    action: '重试一次；若反复失败，可设置 WEFLOW_NO_WECHAT_RESTART=1 后在微信中手动搜索一次，或把 ~/Library/Logs/WeFlow-Lite/key-extraction.log 提供给开发者。'
-  },
-  WECHAT_RESTART_CANCELED: {
-    title: '已取消自动提取',
-    cause: '你在确认框中取消了“重启微信并自动提取”。',
-    action: '重试并在确认框中选择“重启微信并自动提取”；或使用手工密钥。'
-  },
-  WECHAT_RESTART_FAILED: {
-    title: '重启微信失败',
-    cause: '微信未能正常退出，或无法在登录用户的桌面会话中重新启动（例如当前不在图形登录会话中）。',
-    action: '手动退出并重新登录微信后重试；仍失败请使用手工密钥或关闭自动重启后手动搜索。'
+    title: '等待微信登录超时',
+    cause: '等待时间内没有捕获到密钥。',
+    action: '确认微信状态后重新点击“连接微信”（设置中为“自动获取”）。'
   },
   KEY_DATABASE_PROBE_FAILED: {
     title: '数据库校验未通过',
@@ -637,12 +597,7 @@ const CATALOG: Record<string, Diagnosis> = {
   SOURCE_DIRECTORY_UNREADABLE: {
     title: '无法读取该目录',
     cause: '当前用户没有读取权限，或目录位于无法访问的位置。',
-    action: '确认文件夹可以在访达/资源管理器中正常打开；macOS 开启 SIP 时请授予 WeFlow-Lite“完全磁盘访问权限”后重试。'
-  },
-  SOURCE_DIRECTORY_ACCESS_DENIED: {
-    title: 'macOS 拒绝访问微信数据目录',
-    cause: '开启 SIP 时系统限制了跨应用容器目录访问，WeFlow-Lite 尚未获得“完全磁盘访问权限”或“来自其他 App 的数据”权限。',
-    action: '请前往“系统设置 → 隐私与安全性 → 完全磁盘访问权限”添加并开启 WeFlow-Lite（或在“文件与文件夹”中开启“来自其他 App 的数据”），然后重启 WeFlow-Lite 或点击“重新检测”。'
+    action: '确认文件夹可以在资源管理器中正常打开，然后重新选择。'
   },
   SOURCE_PATH_INVALID: {
     title: '不支持这个目录位置',

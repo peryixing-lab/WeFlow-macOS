@@ -18,7 +18,4 @@ module.exports = async context => {
   if (!info.isFile() || info.isSymbolicLink() || info.size < 1) {
     throw new Error('LITE_RUNTIME_PAYLOAD_REJECTED')
   }
-  if (platform !== 'win32' && (info.mode & 0o111) === 0) {
-    throw new Error('LITE_RUNTIME_PAYLOAD_REJECTED')
-  }
 }

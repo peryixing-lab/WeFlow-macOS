@@ -12,7 +12,6 @@
     "build:compile": "electron-vite build && node tools/check-sandbox-preloads.cjs",
     "package:windows:dir": "npm run build:compile && electron-builder --win --x64 --dir --publish never",
     "package:windows": "npm run build:compile && electron-builder --win nsis --x64 --publish never",
-    "package:mac": "npm run build:compile && electron-builder --mac --arm64 --publish never",
     "package:macos": "npm run build:compile && electron-builder --mac --arm64 --publish never",
     "package:linux": "npm run build:compile && electron-builder --linux --x64 --publish never"
   },
@@ -92,45 +91,57 @@
         ]
       }
     ],
-    "mac": {
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64"
-          ]
-        },
-        {
-          "target": "zip",
-          "arch": [
-            "arm64"
-          ]
-        }
-      ],
-      "category": "public.app-category.utilities",
-      "artifactName": "WeFlow-Lite-${version}-${arch}.${ext}",
-      "icon": "icon.icns",
-      "extendInfo": {
-        "NSAppDataUsageDescription": "WeFlow-Lite 需要读取微信应用容器中的本地聊天数据库与媒体目录，用于全本地检索、导出与年度报告生成。"
-      },
-      "identity": null,
-      "hardenedRuntime": false,
-      "gatekeeperAssess": false,
-      "entitlements": "resources/entitlements.mac.plist",
-      "entitlementsInherit": "resources/entitlements.mac.plist"
-    },
     "win": {
       "target": [
         {
-          "target": "zip",
+          "target": "nsis",
           "arch": [
             "x64"
           ]
         }
       ],
-      "artifactName": "WeFlow-Lite-${version}-${arch}.${ext}",
+      "artifactName": "WeFlow-Lite-${version}-${arch}-Setup.${ext}",
       "icon": "icon.ico",
       "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "WeFlow-Lite",
+      "include": "resources/installer.nsh",
+      "unicode": true,
+      "deleteAppDataOnUninstall": false
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "WeFlow-Lite-${version}-macos-${arch}.${ext}",
+      "icon": "icon.png",
+      "identity": null,
+      "hardenedRuntime": false
+    },
+    "linux": {
+      "executableName": "weflow-lite",
+      "target": [
+        {
+          "target": "tar.gz",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "WeFlow-Lite-${version}-linux-${arch}.${ext}",
+      "icon": "icon.png",
+      "category": "Utility"
     }
   }
 }

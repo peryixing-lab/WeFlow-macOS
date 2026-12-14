@@ -12,8 +12,8 @@ import { useStartupReady } from './use-startup-ready'
 import { isLiteRuntimeFileFailure, isNativeReference } from '../../../../../contracts/security/lite-startup'
 
 const fileFailureText = {
-  LITE_RUNTIME_FILE_MISSING: '找不到所需的运行组件。请核对发行包是否完整，以及系统或安全软件是否隔离了文件。',
-  LITE_RUNTIME_FILE_ACCESS_BLOCKED: '系统拒绝了运行组件的文件访问。请在系统安全设置或事件记录中核对拦截详情。'
+  LITE_RUNTIME_FILE_MISSING: '找不到所需的运行组件。请核对发行包是否完整，以及安全软件是否隔离了文件。',
+  LITE_RUNTIME_FILE_ACCESS_BLOCKED: 'Windows 拒绝了运行组件的文件访问。请在安全软件和 Windows 的事件记录中核对拦截详情。'
 }
 
 export function App() {
@@ -119,9 +119,6 @@ export function App() {
             setOnboardingComplete(true)
             setReconnecting(false)
           } : undefined} onComplete={() => {
-            queryClient.removeQueries({ queryKey: ['aggregate-analysis'] })
-            queryClient.removeQueries({ queryKey: ['annual-view-state'] })
-            queryClient.removeQueries({ queryKey: ['conversation-pages'] })
             queryClient.removeQueries({ queryKey: ['accounts'], exact: true })
             setOnboardingComplete(true)
             setReconnecting(false)

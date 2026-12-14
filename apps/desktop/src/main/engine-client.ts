@@ -252,8 +252,7 @@ export class EngineClient {
       await prepareRuntimeEnvironment(childEnvironment, {
         resourcesRoot: resources,
         binRoot: this.pinnedRuntime?.binRoot,
-        isPackaged: app.isPackaged,
-        requireTrustLayout: false
+        isPackaged: app.isPackaged
       })
     }
     catch (error) {

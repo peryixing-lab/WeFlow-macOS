@@ -1,0 +1,52 @@
+# Dependencies
+node_modules/
+**/node_modules/
+.pnpm-store/
+
+# Build, packaging & staged runtime binaries
+apps/desktop/build/
+apps/desktop/dist/
+apps/desktop/out/
+apps/desktop/release-lite/
+apps/desktop/resources/runtime/
+apps/desktop/electron.vite.config.*.mjs
+engine/target/
+*.tsbuildinfo
+coverage/
+
+# Local dev caches, agent worktrees & IDE/editor files
+.alpha/
+.claude/
+.cursor/
+.gemini/
+.deveco/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local WeChat keys, decrypted DBs & exported personal data (never commit)
+all_keys.json
+keys.json
+keys-*.json
+db_key.txt
+decrypted/
+exported/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Environment, logs, temp & OS files
+.env
+.env.*
+*.log
+*.tmp
+__pycache__/
+*.pyc
+.DS_Store
+**/.DS_Store
+._*
+Thumbs.db

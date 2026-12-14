@@ -32,7 +32,6 @@ import { brandLogoFile, PRODUCT_NAME } from '../shared/brand'
 import { isWindowControlAction, WINDOW_CHROME_CHANNELS } from '../shared/window-chrome'
 import { IPC_CHANNELS, type DatabaseKeyAcquisitionMode } from '../shared/bridge'
 import { EngineClient } from './engine-client'
-import { shouldRestartWeChatForCapture, wechatRestartDialogOptions } from './wechat-restart'
 import { reportExportDeadline } from './engine-request-queue'
 import { STARTUP_DETAIL_ENV, withStartupDiagnostics } from './startup-diagnostics'
 import { avatarReadReply } from '../shared/desktop-read-reply'
@@ -439,23 +438,6 @@ function showMainWindow(): void {
   window.focus()
 }
 
-/**
- * The engine restarts WeChat to capture the WCDB passphrase at launch. Ask once
- * per acquisition so the user knows their WeChat window will close and reopen.
- */
-let wechatRestartConsentGranted = false
-
-async function confirmWeChatRestartForCapture(): Promise<void> {
-  if (!shouldRestartWeChatForCapture(process.platform, process.env)) return
-  // Ask once per app session; retries must not interrupt the user repeatedly.
-  if (wechatRestartConsentGranted) return
-  const options = wechatRestartDialogOptions()
-  const window = BrowserWindow.getAllWindows().find(candidate => !candidate.isDestroyed())
-  const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options)
-  if (answer.response !== 0) throw new Error('WECHAT_RESTART_CANCELED')
-  wechatRestartConsentGranted = true
-}
-
 const primaryInstance = app.requestSingleInstanceLock()
 
 if (!primaryInstance) app.quit()
@@ -463,15 +445,7 @@ if (!primaryInstance) app.quit()
 else app.on('second-instance', () => showMainWindow())
 
 if (primaryInstance) app.whenReady().then(async () => {
-  if (process.platform === 'darwin') {
-    Menu.setApplicationMenu(Menu.buildFromTemplate([
-      { role: 'appMenu' },
-      { role: 'editMenu' },
-      { role: 'windowMenu' }
-    ]))
-  } else {
-    Menu.setApplicationMenu(null)
-  }
+  Menu.setApplicationMenu(null)
 
   windowStateStore = new MainWindowStateStore(join(app.getPath('userData'), 'settings', 'window-state-v1.json'))
 
@@ -633,18 +607,11 @@ if (primaryInstance) app.whenReady().then(async () => {
     })
   })
 
-  const analyticsReports = new AnalyticsReportStore(join(app.getPath('userData'), 'analytics-reports'))
-
-  const aggregateRuns = new AggregateRunArchive(analyticsReports)
-
   ipcMain.handle(IPC_CHANNELS.importDatabaseKey, async (_event, accountId: unknown, databaseKeyHex: unknown) => {
     if (typeof accountId !== 'string' || typeof databaseKeyHex !== 'string') throw new Error('DATABASE_KEY_REQUEST_INVALID')
     if (!/^[0-9a-fA-F]{64}$/.test(databaseKeyHex.trim())) throw new Error('DATABASE_KEY_REQUEST_INVALID')
     try {
-      const account = await engine.importDatabaseKey(accountId, databaseKeyHex)
-      aggregateRuns.forgetAccount(accountId)
-      await analyticsReports.removeAccount(accountId)
-      return account
+      return await engine.importDatabaseKey(accountId, databaseKeyHex)
     } finally {
       // The EngineClient zeroes its byte buffer; this local reference is not
       // persisted or included in diagnostics.
@@ -679,18 +646,12 @@ if (primaryInstance) app.whenReady().then(async () => {
       || normalizedTimeout > 900) {
       throw new Error('DATABASE_KEY_ACQUISITION_REQUEST_INVALID')
     }
-    // macOS: the engine restarts WeChat to capture the passphrase at launch,
-    // which needs no Accessibility permission and no manual WeChat operation.
-    if (normalizedMode !== 'memory-scan') await confirmWeChatRestartForCapture()
-    const acquired = await engine.acquireDatabaseKey(
+    return await engine.acquireDatabaseKey(
       accountId,
       processId,
       normalizedMode as DatabaseKeyAcquisitionMode,
       normalizedTimeout
     )
-    aggregateRuns.forgetAccount(accountId)
-    await analyticsReports.removeAccount(accountId)
-    return acquired
   })
 
   ipcMain.handle(IPC_CHANNELS.readAccountAvatar, (_event, url: unknown) => avatarReadReply(() => avatars.read(url)))
@@ -709,6 +670,10 @@ if (primaryInstance) app.whenReady().then(async () => {
       return engine.selectAccount(accountId)
     })
   })
+
+  const analyticsReports = new AnalyticsReportStore(join(app.getPath('userData'), 'analytics-reports'))
+
+  const aggregateRuns = new AggregateRunArchive(analyticsReports)
 
   ipcMain.handle(IPC_CHANNELS.removeAccount, async (event, accountId: unknown) => {
     if (typeof accountId !== 'string' || !accountId.trim()) throw new Error('ACCOUNT_ID_INVALID')

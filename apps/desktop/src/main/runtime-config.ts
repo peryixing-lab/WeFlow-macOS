@@ -57,14 +57,6 @@ export function runtimeEnvironment(
   setAbsoluteIfPresent(environment, 'ALPHA_NATIVE_VAULT_WINDOWS_HELLO_ENVELOPE')
   setAbsoluteIfPresent(environment, 'ALPHA_MEDIA_CACHE_ROOT')
   setAbsoluteIfPresent(environment, 'ALPHA_FFMPEG_PATH')
-  if (process.platform === 'darwin' && !environment.ALPHA_FFMPEG_PATH) {
-    for (const candidate of ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg']) {
-      if (existsSync(candidate)) {
-        environment.ALPHA_FFMPEG_PATH = candidate
-        break
-      }
-    }
-  }
 
   // An unpackaged build gets stable, private defaults while still allowing an
   // operator to override each path explicitly.  The native adapter remains
@@ -283,29 +275,6 @@ export function computeRuntimePayloadBindingDigests(payloadDir: string): {
   }
 }
 
-export function hasDesktopN6fTrustLayout(options: {
-  resourcesRoot: string
-  binRoot?: string
-}): boolean {
-  const searchDirs = [options.binRoot, join(options.resourcesRoot, 'bin'), options.resourcesRoot].filter(
-    (value): value is string => Boolean(value)
-  )
-  if (searchDirs.some(dir =>
-    existsSync(join(dir, 'component-trust.json')) || existsSync(join(dir, 'license-trust.json'))
-  )) {
-    return true
-  }
-  const payloadSearchDirs = [
-    join(options.resourcesRoot, 'runtime-payload'),
-    options.binRoot ? join(dirname(options.binRoot), 'runtime-payload') : undefined,
-    join(options.resourcesRoot, 'runtime', 'runtime-payload'),
-    options.resourcesRoot
-  ].filter((value): value is string => Boolean(value))
-  return payloadSearchDirs.some(dir =>
-    existsSync(join(dir, 'caller.json')) || existsSync(join(dir, 'canonical', 'canonical-set.json'))
-  )
-}
-
 export function resolveDesktopN6fEnvironment(options: {
   resourcesRoot: string
   binRoot?: string
@@ -379,15 +348,9 @@ export function resolveDesktopN6fEnvironment(options: {
 
 export async function prepareRuntimeEnvironment(
   environment: NodeJS.ProcessEnv,
-  n6fOptions?: { resourcesRoot?: string; binRoot?: string; isPackaged?: boolean; requireTrustLayout?: boolean }
+  n6fOptions?: { resourcesRoot?: string; binRoot?: string; isPackaged?: boolean }
 ): Promise<void> {
-  if (
-    n6fOptions?.resourcesRoot
-    && (n6fOptions.requireTrustLayout !== false || hasDesktopN6fTrustLayout({
-      resourcesRoot: n6fOptions.resourcesRoot,
-      binRoot: n6fOptions.binRoot
-    }))
-  ) {
+  if (n6fOptions?.resourcesRoot) {
     Object.assign(
       environment,
       resolveDesktopN6fEnvironment({

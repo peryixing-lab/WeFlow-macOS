@@ -12,10 +12,6 @@
     "desktop:dev": "node tools/lite-desktop.mjs dev",
     "desktop:typecheck": "npm run contracts:ts && npm --prefix apps/desktop run typecheck",
     "desktop:build": "npm run contracts:ts && npm --prefix apps/desktop run build",
-    "engine:build": "node tools/build-macos-engine.mjs",
-    "macos:extract-keys": "apps/desktop/resources/runtime/runtime-payload/weflow-lite-runtime-release extract-keys",
-    "macos:decrypt-dbs": "apps/desktop/resources/runtime/runtime-payload/weflow-lite-runtime-release decrypt-dbs",
-    "macos:export-chat": "apps/desktop/resources/runtime/runtime-payload/weflow-lite-runtime-release export-chat",
     "package": "node tools/lite-desktop.mjs package"
   },
   "devDependencies": {
