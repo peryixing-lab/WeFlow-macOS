@@ -7,21 +7,25 @@ use chrono::{DateTime, FixedOffset, TimeZone};
 use walkdir::WalkDir;
 
 use crate::export::{
-    format_extension, process_media_for_messages, sanitize_folder_name, write_export_document,
-    DirectExportParams, CHAT_EXPORT_MEDIA_KINDS, CHAT_EXPORT_XLSX_DEFAULT_COLUMNS,
+    build_local_media_index, format_extension, process_media_for_messages, sanitize_folder_name,
+    write_export_document, DirectExportParams, LocalMediaIndex, CHAT_EXPORT_MEDIA_KINDS,
+    CHAT_EXPORT_XLSX_DEFAULT_COLUMNS,
 };
 use crate::key_extract::{
     auto_detect_macos_db_storage_dirs, collect_encrypted_dbs, decrypt_database_file,
     load_existing_verified_keys, write_all_keys_json, ExtractionMethod, ExtractionOptions,
     KeyExtractionReport,
 };
-use crate::media::{derive_xor_key_from_legacy_dat, derive_xor_key_from_v4_tail, find_sample_dat_files};
-use crate::vault::{new_uuid_v4, StoredAccount};
+use crate::media::{
+    auto_derive_image_keys, derive_xor_key_from_legacy_dat, derive_xor_key_from_v4_tail,
+    find_sample_dat_files,
+};
+use crate::vault::{detect_ffmpeg, new_uuid_v4, StoredAccount};
 use crate::wcdb::{
     clean_account_subject_id, detect_self_username, inspect_layout, load_optional_user_keys,
     md5_hex, normalize_unix_ms, open_db_readonly, parse_keys_json_str, read_contacts_all,
-    read_conversation_messages, read_conversations_all, read_hardlink_index, AccountDbLayout,
-    ContactRow, CHAT_EXPORT_MESSAGE_TYPES,
+    read_conversation_messages, read_conversations_all, AccountDbLayout, ContactRow,
+    CHAT_EXPORT_MESSAGE_TYPES,
 };
 
 struct TempSnapDir(PathBuf);
@@ -906,14 +910,20 @@ fn cmd_export_chat(args: &[String]) -> i32 {
     }
 
     let mut image_xor_key = None;
+    let mut image_aes_key = None;
     if include_media {
-        for sample in find_sample_dat_files(&layout.account_dir, 8) {
-            if let Ok(bytes) = fs::read(&sample) {
-                if let Some(k) =
-                    derive_xor_key_from_v4_tail(&bytes).or_else(|| derive_xor_key_from_legacy_dat(&bytes))
-                {
-                    image_xor_key = Some(k);
-                    break;
+        if let Ok(derived) = auto_derive_image_keys(&layout.account_dir, Some(&my_subject_id)) {
+            image_xor_key = Some(derived.xor_key);
+            image_aes_key = Some(derived.aes_key);
+        } else {
+            for sample in find_sample_dat_files(&layout.account_dir, 8) {
+                if let Ok(bytes) = fs::read(&sample) {
+                    if let Some(k) = derive_xor_key_from_v4_tail(&bytes)
+                        .or_else(|| derive_xor_key_from_legacy_dat(&bytes))
+                    {
+                        image_xor_key = Some(k);
+                        break;
+                    }
                 }
             }
         }
@@ -935,13 +945,14 @@ fn cmd_export_chat(args: &[String]) -> i32 {
         database_key_hex: default_key.clone(),
         per_db_keys: per_db_keys.clone(),
         image_xor_key,
+        image_aes_key,
         ..Default::default()
     };
 
-    let hardlinks = if include_media {
-        read_hardlink_index(&layout, default_key.as_deref(), &per_db_keys, Some(snap_dir))
+    let media_index = if include_media {
+        build_local_media_index(&acc, &layout, Some(snap_dir), detect_ffmpeg())
     } else {
-        HashMap::new()
+        LocalMediaIndex::empty(detect_ffmpeg())
     };
     let media_kinds: Vec<String> = if include_media {
         CHAT_EXPORT_MEDIA_KINDS
@@ -997,8 +1008,9 @@ fn cmd_export_chat(args: &[String]) -> i32 {
                 &msgs,
                 &conv_dir,
                 &media_kinds,
-                &hardlinks,
+                &media_index,
                 None,
+                480,
             )
         } else {
             (0, 0, Vec::new(), HashMap::new())

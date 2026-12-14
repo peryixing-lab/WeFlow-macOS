@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
@@ -12,7 +12,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::accounts::require_open_account;
-use crate::media::decrypt_dat_bytes;
+use crate::media::{
+    decode_voice_silk, decrypt_dat_bytes, decrypt_emoticon_bytes, decrypt_emoticon_store_bundle,
+    detect_decrypted_media_format, is_wxgf_format, transcode_wxgf,
+};
 use crate::protocol::alpha::engine::v1::{
     CancelChatExportRequest, CancelChatExportResponse, ChatExportCategoryCount,
     ChatExportConversationStats, ChatExportJobItem, ChatExportJobSnapshot,
@@ -22,11 +25,12 @@ use crate::protocol::alpha::engine::v1::{
     StartChatExportRequest, StartChatExportResponse, WatchChatExportRequest,
 };
 use crate::protocol::EngineError;
-use crate::vault::{new_uuid_v4, now_unix_ms, StoredAccount, VaultStore};
+use crate::vault::{detect_ffmpeg, new_uuid_v4, now_unix_ms, StoredAccount, VaultStore};
 use crate::wcdb::{
-    md5_hex, read_contacts_all, read_conversation_messages, read_conversations_all,
-    read_hardlink_index, read_voice_blob, AccountDbLayout, ContactRow, ConversationRow,
-    ParsedMessage, CHAT_EXPORT_MESSAGE_TYPES,
+    md5_hex, read_contacts_all, read_conversation_messages, read_conversation_voice_blobs,
+    read_conversations_all, read_hardlink_index, read_store_emoticon_index, AccountDbLayout,
+    ContactRow, ConversationRow, ConversationVoiceBlobs, ParsedMessage, StoreEmoticonEntry,
+    CHAT_EXPORT_MESSAGE_TYPES,
 };
 
 pub const CHAT_EXPORT_MEDIA_KINDS: &[&str] = &["image", "voice", "video", "emoji", "file"];
@@ -476,6 +480,7 @@ pub fn handle_start_chat_export(
         );
     }
 
+    let ffmpeg_path = vault.paths().ffmpeg_path.clone().or_else(detect_ffmpeg);
     let job_id_bg = job_id.clone();
     let job_dir_bg = job_dir.clone();
     thread::spawn(move || {
@@ -485,6 +490,7 @@ pub fn handle_start_chat_export(
             &snap,
             &params,
             &job_dir_bg,
+            ffmpeg_path,
             Some((&job_id_bg, canceled.clone())),
         );
     });
@@ -544,7 +550,7 @@ pub fn run_export_job_blocking(
         &dummy_id,
         now,
     )?;
-    execute_export_job(acc, layout, snap_dir, params, &job_dir, None)
+    execute_export_job(acc, layout, snap_dir, params, &job_dir, detect_ffmpeg(), None)
 }
 
 pub fn handle_export_conversation(
@@ -601,17 +607,6 @@ pub fn handle_export_conversation(
         req.end_time_unix_ms,
     )?;
 
-    let hardlinks = if req.include_media {
-        read_hardlink_index(
-            &layout,
-            acc.database_key_hex.as_deref(),
-            &acc.per_db_keys,
-            Some(&snap),
-        )
-    } else {
-        HashMap::new()
-    };
-
     let media_kinds: Vec<String> = if req.include_media {
         CHAT_EXPORT_MEDIA_KINDS
             .iter()
@@ -619,6 +614,13 @@ pub fn handle_export_conversation(
             .collect()
     } else {
         Vec::new()
+    };
+
+    let ffmpeg_path = vault.paths().ffmpeg_path.clone().or_else(detect_ffmpeg);
+    let media_index = if req.include_media {
+        build_local_media_index(&acc, &layout, Some(&snap), ffmpeg_path)
+    } else {
+        LocalMediaIndex::empty(ffmpeg_path)
     };
 
     let stem = dest
@@ -659,8 +661,9 @@ pub fn handle_export_conversation(
         &msgs,
         &parent_dir,
         &params.media_kinds,
-        &hardlinks,
+        &media_index,
         None,
+        params.utc_offset_minutes,
     );
 
     write_manifest_file(&manifest_path, &manifest_items)?;
@@ -728,6 +731,7 @@ fn execute_export_job(
     snap_dir: &Path,
     params: &DirectExportParams,
     job_dir: &Path,
+    ffmpeg_path: Option<PathBuf>,
     tracking: Option<(&str, Arc<AtomicBool>)>,
 ) -> Result<ExportExecutionSummary, EngineError> {
     let canceled_flag = tracking
@@ -763,15 +767,10 @@ fn execute_export_job(
     let conv_map: HashMap<String, ConversationRow> =
         convs.into_iter().map(|c| (c.id.clone(), c)).collect();
 
-    let hardlinks = if params.media_kinds.is_empty() && !params.avatars {
-        HashMap::new()
+    let media_index = if params.media_kinds.is_empty() && !params.avatars {
+        LocalMediaIndex::empty(ffmpeg_path)
     } else {
-        read_hardlink_index(
-            layout,
-            acc.database_key_hex.as_deref(),
-            &acc.per_db_keys,
-            Some(snap_dir),
-        )
+        build_local_media_index(acc, layout, Some(snap_dir), ffmpeg_path)
     };
 
     let allowed_types: HashSet<&str> = params.message_types.iter().map(|s| s.as_str()).collect();
@@ -945,12 +944,13 @@ fn execute_export_job(
             &msgs,
             &conv_dir,
             &params.media_kinds,
-            &hardlinks,
+            &media_index,
             if params.avatars {
                 Some(&contact_map)
             } else {
                 None
             },
+            params.utc_offset_minutes,
         );
 
         let manifest_path = conv_dir.join("export-manifest.json");
@@ -1216,6 +1216,1027 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+pub(crate) struct LocalMediaIndex {
+    pub hardlinks: HashMap<String, PathBuf>,
+    pub attach_by_stem: HashMap<String, Vec<PathBuf>>,
+    pub video_by_stem: HashMap<String, PathBuf>,
+    pub file_by_name: HashMap<String, PathBuf>,
+    pub file_by_stem: HashMap<String, PathBuf>,
+    pub emoticon_files: HashMap<String, Vec<PathBuf>>,
+    pub store_emoticons: HashMap<String, StoreEmoticonEntry>,
+    pub emoticon_keys: Vec<[u8; 16]>,
+    pub store_bundles: Mutex<HashMap<String, Option<Vec<u8>>>>,
+    pub account_dir: PathBuf,
+    pub ffmpeg_path: Option<PathBuf>,
+}
+
+impl LocalMediaIndex {
+    pub(crate) fn empty(ffmpeg_path: Option<PathBuf>) -> Self {
+        Self {
+            hardlinks: HashMap::new(),
+            attach_by_stem: HashMap::new(),
+            video_by_stem: HashMap::new(),
+            file_by_name: HashMap::new(),
+            file_by_stem: HashMap::new(),
+            emoticon_files: HashMap::new(),
+            store_emoticons: HashMap::new(),
+            emoticon_keys: Vec::new(),
+            store_bundles: Mutex::new(HashMap::new()),
+            account_dir: PathBuf::new(),
+            ffmpeg_path,
+        }
+    }
+}
+
+fn is_32_hex_ascii(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn attach_variant_rank(path: &Path) -> u8 {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.ends_with("_h.dat") {
+        0
+    } else if fname.ends_with("_t.dat") {
+        3
+    } else if fname.ends_with("_b.dat") || fname.ends_with("_c.dat") {
+        2
+    } else if fname.ends_with(".dat") {
+        1
+    } else {
+        4
+    }
+}
+
+fn extract_dat_base_stem(fname_lower: &str) -> Option<&str> {
+    let stem = fname_lower.strip_suffix(".dat")?;
+    let base = stem
+        .strip_suffix("_h")
+        .or_else(|| stem.strip_suffix("_t"))
+        .or_else(|| stem.strip_suffix("_c"))
+        .or_else(|| stem.strip_suffix("_b"))
+        .unwrap_or(stem);
+    if is_32_hex_ascii(base) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+fn collect_emoticon_dir_files(
+    dir: &Path,
+    out: &mut HashMap<String, Vec<PathBuf>>,
+) {
+    if !dir.is_dir() {
+        return;
+    }
+    for entry in walkdir::WalkDir::new(dir)
+        .max_depth(4)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if fname.ends_with(".icon") {
+            continue;
+        }
+        let stem = fname.split('.').next().unwrap_or("");
+        if is_32_hex_ascii(stem) {
+            out.entry(stem.to_string())
+                .or_default()
+                .push(path.to_path_buf());
+        }
+    }
+}
+
+pub(crate) fn build_local_media_index(
+    acc: &StoredAccount,
+    layout: &AccountDbLayout,
+    snap_dir: Option<&Path>,
+    ffmpeg_path: Option<PathBuf>,
+) -> LocalMediaIndex {
+    let hardlinks = read_hardlink_index(
+        layout,
+        acc.database_key_hex.as_deref(),
+        &acc.per_db_keys,
+        snap_dir,
+    );
+
+    let mut attach_by_stem: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for rel in ["msg/attach", "FileStorage/MsgAttach"] {
+        let attach_root = layout.account_dir.join(rel);
+        if !attach_root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&attach_root)
+            .max_depth(6)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let fname_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if let Some(base) = extract_dat_base_stem(&fname_lower) {
+                attach_by_stem
+                    .entry(base.to_string())
+                    .or_default()
+                    .push(entry.into_path());
+            } else if let Some((stem, ext)) = fname_lower.rsplit_once('.') {
+                if matches!(ext, "jpg" | "jpeg" | "png" | "gif" | "webp" | "mp4")
+                    && is_32_hex_ascii(stem)
+                {
+                    attach_by_stem
+                        .entry(stem.to_string())
+                        .or_default()
+                        .push(entry.into_path());
+                }
+            }
+        }
+    }
+    for paths in attach_by_stem.values_mut() {
+        paths.sort_by_key(|p| attach_variant_rank(p));
+    }
+
+    let mut video_by_stem: HashMap<String, PathBuf> = HashMap::new();
+    for rel in ["msg/video", "FileStorage/Video"] {
+        let video_root = layout.account_dir.join(rel);
+        if !video_root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&video_root)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let fname_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let stem = fname_lower
+                .strip_suffix(".mp4")
+                .or_else(|| fname_lower.strip_suffix(".mov"));
+            if let Some(stem) = stem.filter(|s| !s.is_empty()) {
+                video_by_stem
+                    .entry(stem.to_string())
+                    .or_insert_with(|| entry.into_path());
+            }
+        }
+    }
+
+    let mut file_by_name: HashMap<String, PathBuf> = HashMap::new();
+    let mut file_by_stem: HashMap<String, PathBuf> = HashMap::new();
+    for rel in ["msg/file", "FileStorage/File"] {
+        let file_root = layout.account_dir.join(rel);
+        if !file_root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&file_root)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let path = entry.into_path();
+            if let Some((stem, _)) = fname.rsplit_once('.') {
+                let stem_lower = stem.to_ascii_lowercase();
+                if is_32_hex_ascii(&stem_lower) {
+                    file_by_stem
+                        .entry(stem_lower)
+                        .or_insert_with(|| path.clone());
+                }
+            } else if is_32_hex_ascii(&fname) {
+                file_by_stem
+                    .entry(fname.to_ascii_lowercase())
+                    .or_insert_with(|| path.clone());
+            }
+            let lower = fname.to_ascii_lowercase();
+            file_by_name.entry(fname).or_insert_with(|| path.clone());
+            file_by_name.entry(lower).or_insert(path);
+        }
+    }
+
+    let mut emoticon_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    // Priority: Persist -> cache/*/Emoticon -> Thumb
+    collect_emoticon_dir_files(
+        &layout.account_dir.join("business/emoticon/Persist"),
+        &mut emoticon_files,
+    );
+    let cache_root = layout.account_dir.join("cache");
+    if let Ok(entries) = fs::read_dir(&cache_root) {
+        for entry in entries.flatten() {
+            let emo_cache = entry.path().join("Emoticon");
+            collect_emoticon_dir_files(&emo_cache, &mut emoticon_files);
+        }
+    }
+    collect_emoticon_dir_files(
+        &layout.account_dir.join("business/emoticon/Thumb"),
+        &mut emoticon_files,
+    );
+
+    let store_emoticons = read_store_emoticon_index(
+        layout,
+        acc.database_key_hex.as_deref(),
+        &acc.per_db_keys,
+        snap_dir,
+    );
+    let subject_hint = if acc.subject_id.trim().is_empty() {
+        None
+    } else {
+        Some(acc.subject_id.as_str())
+    };
+    let emoticon_keys = crate::media::derive_emoticon_aes_key_candidates(&layout.account_dir, subject_hint);
+
+    LocalMediaIndex {
+        hardlinks,
+        attach_by_stem,
+        video_by_stem,
+        file_by_name,
+        file_by_stem,
+        emoticon_files,
+        store_emoticons,
+        emoticon_keys,
+        store_bundles: Mutex::new(HashMap::new()),
+        account_dir: layout.account_dir.clone(),
+        ffmpeg_path,
+    }
+}
+
+fn load_store_bundle_cached(
+    index: &LocalMediaIndex,
+    is_persist: bool,
+    pkg_md5: &str,
+) -> Option<Vec<u8>> {
+    if pkg_md5.len() < 2 {
+        return None;
+    }
+    let cache_key = format!("{}:{pkg_md5}", if is_persist { "P" } else { "T" });
+    if let Some(cached) = index.store_bundles.lock().unwrap().get(&cache_key).cloned() {
+        return cached;
+    }
+    let sub = if is_persist {
+        "PersistStore"
+    } else {
+        "ThumbStore"
+    };
+    let path = index
+        .account_dir
+        .join("business")
+        .join("emoticon")
+        .join(sub)
+        .join(&pkg_md5[..2])
+        .join(pkg_md5);
+    let decrypted = fs::read(&path)
+        .ok()
+        .and_then(|raw| decrypt_emoticon_store_bundle(&raw, &index.emoticon_keys));
+    index
+        .store_bundles
+        .lock()
+        .unwrap()
+        .insert(cache_key, decrypted.clone());
+    decrypted
+}
+
+fn finalize_emoticon_payload(
+    raw_dec: Vec<u8>,
+    ext_hint: &str,
+    ffmpeg_path: Option<&Path>,
+) -> (Vec<u8>, String) {
+    if ext_hint == "wxgf" || is_wxgf_format(&raw_dec) {
+        if let Some(trans) = transcode_wxgf(&raw_dec, ffmpeg_path, true) {
+            return (trans.bytes, trans.ext.to_string());
+        }
+    }
+    (raw_dec, ext_hint.to_string())
+}
+
+fn resolve_offline_emoji_bytes(
+    msg: &ParsedMessage,
+    index: &LocalMediaIndex,
+    conv_md5: &str,
+) -> Option<(Vec<u8>, String, Option<String>)> {
+    let ffmpeg = index.ffmpeg_path.as_deref();
+    let mut fallback_wxgf: Option<(Vec<u8>, String, Option<String>)> = None;
+
+    for md5 in &msg.media_md5s {
+        let key = md5.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(paths) = index.emoticon_files.get(&key) {
+            for p in paths {
+                let Ok(raw) = fs::read(p) else {
+                    continue;
+                };
+                if let Some(dec) = decrypt_emoticon_bytes(&raw, &index.emoticon_keys) {
+                    let (bytes, ext) = finalize_emoticon_payload(dec.bytes, dec.ext, ffmpeg);
+                    let orig = p.file_name().map(|n| n.to_string_lossy().to_string());
+                    if ext != "wxgf" {
+                        return Some((bytes, ext, orig));
+                    }
+                    if fallback_wxgf.is_none() {
+                        fallback_wxgf = Some((bytes, ext, orig));
+                    }
+                }
+            }
+        }
+        if let Some(entry) = index.store_emoticons.get(&key) {
+            for (is_persist, off, sz) in [
+                (true, entry.emoticon_offset, entry.emoticon_size),
+                (false, entry.thumb_offset, entry.thumb_size),
+            ] {
+                if sz == 0 {
+                    continue;
+                }
+                if let Some(bundle) = load_store_bundle_cached(index, is_persist, &entry.package_md5)
+                {
+                    if let Some(end) = off.checked_add(sz) {
+                        if end <= bundle.len() {
+                            let slice = &bundle[off..end];
+                            if let Some((ext_hint, _)) = detect_decrypted_media_format(slice) {
+                                let (bytes, ext) =
+                                    finalize_emoticon_payload(slice.to_vec(), ext_hint, ffmpeg);
+                                let orig_name = Some(format!("{key}.{ext}"));
+                                if ext != "wxgf" {
+                                    return Some((bytes, ext, orig_name));
+                                }
+                                if fallback_wxgf.is_none() {
+                                    fallback_wxgf = Some((bytes, ext, orig_name));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(p) = index.hardlinks.get(&key) {
+            if let Ok(raw) = fs::read(p) {
+                if let Some(dec) = decrypt_emoticon_bytes(&raw, &index.emoticon_keys) {
+                    let (bytes, ext) = finalize_emoticon_payload(dec.bytes, dec.ext, ffmpeg);
+                    return Some((
+                        bytes,
+                        ext,
+                        p.file_name().map(|n| n.to_string_lossy().to_string()),
+                    ));
+                }
+            }
+        }
+        if let Some(p) = probe_direct_attach_path(&index.account_dir, conv_md5, "emoji", &key) {
+            if let Ok(raw) = fs::read(&p) {
+                if let Some(dec) = decrypt_emoticon_bytes(&raw, &index.emoticon_keys) {
+                    let (bytes, ext) = finalize_emoticon_payload(dec.bytes, dec.ext, ffmpeg);
+                    return Some((
+                        bytes,
+                        ext,
+                        p.file_name().map(|n| n.to_string_lossy().to_string()),
+                    ));
+                }
+            }
+        }
+    }
+    fallback_wxgf
+}
+
+fn push_unique_path(dst: &mut Vec<PathBuf>, p: PathBuf) {
+    if p.is_file() && !dst.iter().any(|existing| existing == &p) {
+        dst.push(p);
+    }
+}
+
+struct MediaItemOutcome {
+    included: bool,
+    attachment: Option<(usize, String)>,
+    manifest: ManifestItem,
+}
+
+#[derive(Default)]
+struct FileNameRegistry(Mutex<HashMap<String, (String, String)>>);
+
+fn format_ts_filename(unix_ms: i64, offset_minutes: i32) -> Option<String> {
+    if unix_ms <= 0 {
+        return None;
+    }
+    let offset = FixedOffset::east_opt(offset_minutes * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+    let dt: DateTime<FixedOffset> = offset.timestamp_millis_opt(unix_ms).single()?;
+    Some(dt.format("%Y%m%d_%H%M%S").to_string())
+}
+
+fn build_timestamped_media_rel(
+    kind: &str,
+    sent_at_unix_ms: i64,
+    utc_offset_minutes: i32,
+    hash: &str,
+    ext: &str,
+) -> String {
+    let short = &hash[..hash.len().min(8)];
+    if let Some(ts) = format_ts_filename(sent_at_unix_ms, utc_offset_minutes) {
+        format!("media/{kind}/{ts}_{short}.{ext}")
+    } else {
+        let mid = &hash[..hash.len().min(16)];
+        format!("media/{kind}/{mid}.{ext}")
+    }
+}
+
+fn sanitize_original_filename(raw_name: &str, fallback_ext: &str) -> Option<(String, String)> {
+    let leaf = raw_name
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(leaf.len());
+    for ch in leaf.chars() {
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(&['.', ' '][..]);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let (raw_stem, clean_ext) = match cleaned.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            (s, e.to_ascii_lowercase())
+        }
+        _ => {
+            let ext = fallback_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            (cleaned, ext)
+        }
+    };
+
+    let stem_trimmed = raw_stem.trim().trim_end_matches(&['.', ' '][..]);
+    if stem_trimmed.is_empty() || is_32_hex_ascii(&stem_trimmed.to_ascii_lowercase()) {
+        return None;
+    }
+    let mut end = stem_trimmed.len().min(180);
+    while end > 0 && !stem_trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = stem_trimmed[..end].trim_end().to_string();
+    if stem.is_empty() {
+        return None;
+    }
+    let ext = if clean_ext.is_empty() {
+        "bin".to_string()
+    } else {
+        clean_ext
+    };
+    Some((stem, ext))
+}
+
+impl FileNameRegistry {
+    fn reserve(
+        &self,
+        orig_name: Option<&str>,
+        fallback_ext: &str,
+        sent_at_unix_ms: i64,
+        utc_offset_minutes: i32,
+        hash: &str,
+    ) -> String {
+        let Some((stem, ext)) = orig_name.and_then(|n| sanitize_original_filename(n, fallback_ext)) else {
+            return build_timestamped_media_rel("file", sent_at_unix_ms, utc_offset_minutes, hash, fallback_ext);
+        };
+
+        let mut map = self.0.lock().unwrap();
+        let cand = format!("{stem}.{ext}");
+        let key = cand.to_ascii_lowercase();
+        if let Some((existing_exact, existing_hash)) = map.get(&key) {
+            if existing_hash == hash {
+                return format!("media/file/{existing_exact}");
+            }
+        } else {
+            map.insert(key, (cand.clone(), hash.to_string()));
+            return format!("media/file/{cand}");
+        }
+
+        let short = &hash[..hash.len().min(8)];
+        let cand_short = format!("{stem}_{short}.{ext}");
+        let key_short = cand_short.to_ascii_lowercase();
+        if let Some((existing_exact, existing_hash)) = map.get(&key_short) {
+            if existing_hash == hash {
+                return format!("media/file/{existing_exact}");
+            }
+        } else {
+            map.insert(key_short, (cand_short.clone(), hash.to_string()));
+            return format!("media/file/{cand_short}");
+        }
+
+        let mut n = 2u32;
+        loop {
+            let next_cand = format!("{stem}_{short}_{n}.{ext}");
+            let next_key = next_cand.to_ascii_lowercase();
+            match map.get(&next_key) {
+                Some((existing_exact, existing_hash)) if existing_hash == hash => {
+                    return format!("media/file/{existing_exact}");
+                }
+                Some(_) => {
+                    n += 1;
+                }
+                None => {
+                    map.insert(next_key, (next_cand.clone(), hash.to_string()));
+                    return format!("media/file/{next_cand}");
+                }
+            }
+        }
+    }
+}
+
+fn reserve_non_emoji_media_rel(
+    kind: &str,
+    orig_name: Option<&str>,
+    ext: &str,
+    sent_at_unix_ms: i64,
+    utc_offset_minutes: i32,
+    hash: &str,
+    file_names: &FileNameRegistry,
+) -> String {
+    if kind == "file" {
+        file_names.reserve(orig_name, ext, sent_at_unix_ms, utc_offset_minutes, hash)
+    } else {
+        build_timestamped_media_rel(kind, sent_at_unix_ms, utc_offset_minutes, hash, ext)
+    }
+}
+
+fn make_media_error_manifest(
+    status: &str,
+    kind: &str,
+    original_filename: &Option<String>,
+    msg_idx_1: u64,
+    error_code: &str,
+) -> MediaItemOutcome {
+    MediaItemOutcome {
+        included: false,
+        attachment: None,
+        manifest: ManifestItem {
+            status: status.to_string(),
+            media_kind: Some(kind.to_string()),
+            relative_path: None,
+            original_filename: original_filename.clone(),
+            message_index_1based: Some(msg_idx_1),
+            note: None,
+            error_code: Some(error_code.to_string()),
+        },
+    }
+}
+
+fn process_single_media_item(
+    acc: &StoredAccount,
+    layout: &AccountDbLayout,
+    conv_md5: &str,
+    conv_dir: &Path,
+    media_index: &LocalMediaIndex,
+    voice_blobs: &ConversationVoiceBlobs,
+    file_names: &FileNameRegistry,
+    utc_offset_minutes: i32,
+    idx: usize,
+    msg: &ParsedMessage,
+    kind: &'static str,
+) -> MediaItemOutcome {
+    let msg_idx_1 = (idx + 1) as u64;
+
+    if kind == "voice" {
+        let blob = (msg.server_id > 0)
+            .then(|| voice_blobs.by_svr_id.get(&msg.server_id))
+            .flatten()
+            .or_else(|| voice_blobs.by_local_id.get(&msg.local_id));
+        if let Some(blob) = blob {
+            let (voice_bytes, voice_ext, voice_note) =
+                if let Some((decoded, ext)) =
+                    decode_voice_silk(blob, media_index.ffmpeg_path.as_deref())
+                {
+                    (decoded, ext, "voice_transcoded")
+                } else {
+                    (blob.clone(), "silk", "voice_original_format")
+                };
+            let hash = sha256_hex(&voice_bytes);
+            let rel = build_timestamped_media_rel(
+                "voice",
+                msg.sent_at_unix_ms,
+                utc_offset_minutes,
+                &hash,
+                voice_ext,
+            );
+            let target = conv_dir.join(&rel);
+            if save_media_bytes(&target, &voice_bytes).is_ok() {
+                return MediaItemOutcome {
+                    included: true,
+                    attachment: Some((idx, rel.clone())),
+                    manifest: ManifestItem {
+                        status: "included".to_string(),
+                        media_kind: Some("voice".to_string()),
+                        relative_path: Some(rel),
+                        original_filename: msg.file_name.clone(),
+                        message_index_1based: Some(msg_idx_1),
+                        note: Some(voice_note.to_string()),
+                        error_code: None,
+                    },
+                };
+            }
+        }
+        return make_media_error_manifest(
+            "not_found",
+            "voice",
+            &msg.file_name,
+            msg_idx_1,
+            "export.media_not_found",
+        );
+    }
+
+    if kind == "emoji" {
+        if let Some((final_bytes, final_ext, orig_name)) =
+            resolve_offline_emoji_bytes(msg, media_index, conv_md5)
+        {
+            let hash = sha256_hex(&final_bytes);
+            let rel = format!("media/emoji/{hash}.{final_ext}");
+            let target = conv_dir.join(&rel);
+            return match save_media_bytes(&target, &final_bytes) {
+                Ok(_) => MediaItemOutcome {
+                    included: true,
+                    attachment: Some((idx, rel.clone())),
+                    manifest: ManifestItem {
+                        status: "included".to_string(),
+                        media_kind: Some("emoji".to_string()),
+                        relative_path: Some(rel),
+                        original_filename: msg.file_name.clone().or(orig_name),
+                        message_index_1based: Some(msg_idx_1),
+                        note: None,
+                        error_code: None,
+                    },
+                },
+                Err(_) => make_media_error_manifest(
+                    "write_failed",
+                    "emoji",
+                    &msg.file_name,
+                    msg_idx_1,
+                    "export.media_write_failed",
+                ),
+            };
+        }
+        return make_media_error_manifest(
+            "not_found",
+            "emoji",
+            &msg.file_name,
+            msg_idx_1,
+            "export.media_not_found",
+        );
+    }
+
+    if kind == "image" {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for md5 in &msg.media_md5s {
+            let key = md5.to_ascii_lowercase();
+            if let Some(p) = media_index.hardlinks.get(&key) {
+                push_unique_path(&mut candidates, p.clone());
+            }
+            if let Some(paths) = media_index.attach_by_stem.get(&key) {
+                for p in paths {
+                    push_unique_path(&mut candidates, p.clone());
+                }
+            }
+        }
+        if candidates.is_empty() {
+            for md5 in &msg.media_md5s {
+                if let Some(p) = probe_direct_attach_path(&layout.account_dir, conv_md5, kind, md5) {
+                    push_unique_path(&mut candidates, p);
+                }
+            }
+        }
+        candidates.sort_by_key(|p| attach_variant_rank(p));
+
+        if candidates.is_empty() {
+            return make_media_error_manifest(
+                "not_found",
+                "image",
+                &msg.file_name,
+                msg_idx_1,
+                "export.media_not_found",
+            );
+        }
+
+        let mut resolved_image: Option<(Vec<u8>, String, PathBuf)> = None;
+        let mut wxgf_fallback: Option<(Vec<u8>, String, PathBuf)> = None;
+        let mut read_fail = false;
+        let mut last_decrypt_err: Option<&'static str> = None;
+
+        for cand_path in &candidates {
+            let Ok(raw_bytes) = fs::read(cand_path) else {
+                read_fail = true;
+                continue;
+            };
+            match decrypt_dat_bytes(
+                &raw_bytes,
+                acc.image_xor_key,
+                acc.image_aes_key.as_deref(),
+            ) {
+                Ok(dec) => {
+                    if dec.ext == "wxgf" {
+                        if let Some(jpg) = transcode_wxgf(
+                            &dec.bytes,
+                            media_index.ffmpeg_path.as_deref(),
+                            false,
+                        ) {
+                            resolved_image =
+                                Some((jpg.bytes, jpg.ext.to_string(), cand_path.clone()));
+                            break;
+                        }
+                        if wxgf_fallback.is_none() {
+                            wxgf_fallback =
+                                Some((dec.bytes, dec.ext.to_string(), cand_path.clone()));
+                        }
+                    } else {
+                        resolved_image =
+                            Some((dec.bytes, dec.ext.to_string(), cand_path.clone()));
+                        break;
+                    }
+                }
+                Err(code) => {
+                    last_decrypt_err = Some(code);
+                }
+            }
+        }
+
+        let final_choice = resolved_image.or(wxgf_fallback);
+        let Some((final_bytes, final_ext, src_path)) = final_choice else {
+            if let Some(code) = last_decrypt_err {
+                let status = if code.contains("KEY") {
+                    "missing_key"
+                } else {
+                    "invalid_payload"
+                };
+                return make_media_error_manifest(
+                    status,
+                    "image",
+                    &msg.file_name,
+                    msg_idx_1,
+                    &format!("export.{}", code.to_lowercase()),
+                );
+            }
+            return make_media_error_manifest(
+                if read_fail { "read_failed" } else { "not_found" },
+                "image",
+                &msg.file_name,
+                msg_idx_1,
+                if read_fail {
+                    "export.media_read_failed"
+                } else {
+                    "export.media_not_found"
+                },
+            );
+        };
+
+        let hash = sha256_hex(&final_bytes);
+        let rel = build_timestamped_media_rel(
+            "image",
+            msg.sent_at_unix_ms,
+            utc_offset_minutes,
+            &hash,
+            &final_ext,
+        );
+        let target = conv_dir.join(&rel);
+        return match save_media_bytes(&target, &final_bytes) {
+            Ok(_) => MediaItemOutcome {
+                included: true,
+                attachment: Some((idx, rel.clone())),
+                manifest: ManifestItem {
+                    status: "included".to_string(),
+                    media_kind: Some("image".to_string()),
+                    relative_path: Some(rel),
+                    original_filename: msg
+                        .file_name
+                        .clone()
+                        .or_else(|| src_path.file_name().map(|n| n.to_string_lossy().to_string())),
+                    message_index_1based: Some(msg_idx_1),
+                    note: None,
+                    error_code: None,
+                },
+            },
+            Err(_) => make_media_error_manifest(
+                "write_failed",
+                "image",
+                &msg.file_name,
+                msg_idx_1,
+                "export.media_write_failed",
+            ),
+        };
+    }
+
+    // Remaining kinds: video and file
+    let mut resolved_path: Option<PathBuf> = None;
+    for md5 in &msg.media_md5s {
+        let key = md5.to_ascii_lowercase();
+        if let Some(p) = media_index.hardlinks.get(&key) {
+            if kind != "video" || !p.to_string_lossy().to_ascii_lowercase().ends_with("_thumb.jpg") {
+                resolved_path = Some(p.clone());
+                break;
+            }
+        }
+        if kind == "video" {
+            if let Some(p) = media_index.video_by_stem.get(&key) {
+                resolved_path = Some(p.clone());
+                break;
+            }
+        } else if let Some(p) = media_index.file_by_stem.get(&key) {
+            resolved_path = Some(p.clone());
+            break;
+        }
+    }
+    if resolved_path.is_none() && kind == "file" {
+        if let Some(ref fname) = msg.file_name {
+            let safe_name = !Path::new(fname)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir));
+            if safe_name {
+                resolved_path = media_index
+                    .file_by_name
+                    .get(fname)
+                    .or_else(|| media_index.file_by_name.get(&fname.to_ascii_lowercase()))
+                    .cloned();
+            }
+        }
+    }
+    if resolved_path.is_none() {
+        for md5 in &msg.media_md5s {
+            if let Some(p) = probe_direct_attach_path(&layout.account_dir, conv_md5, kind, md5) {
+                resolved_path = Some(p);
+                break;
+            }
+        }
+    }
+
+    let Some(src_path) = resolved_path else {
+        return make_media_error_manifest(
+            "not_found",
+            kind,
+            &msg.file_name,
+            msg_idx_1,
+            "export.media_not_found",
+        );
+    };
+
+    let ext_lower = src_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ext_lower == "dat" {
+        let Ok(raw_bytes) = fs::read(&src_path) else {
+            return make_media_error_manifest(
+                "read_failed",
+                kind,
+                &msg.file_name,
+                msg_idx_1,
+                "export.media_read_failed",
+            );
+        };
+        let (final_bytes, final_ext) =
+            match decrypt_dat_bytes(&raw_bytes, acc.image_xor_key, acc.image_aes_key.as_deref()) {
+                Ok(dec) => {
+                    if dec.ext == "wxgf" {
+                        if let Some(jpg) = transcode_wxgf(
+                            &dec.bytes,
+                            media_index.ffmpeg_path.as_deref(),
+                            false,
+                        ) {
+                            (jpg.bytes, jpg.ext.to_string())
+                        } else {
+                            (dec.bytes, dec.ext.to_string())
+                        }
+                    } else {
+                        (dec.bytes, dec.ext.to_string())
+                    }
+                }
+                Err(code) => {
+                    let status = if code.contains("KEY") {
+                        "missing_key"
+                    } else {
+                        "invalid_payload"
+                    };
+                    return make_media_error_manifest(
+                        status,
+                        kind,
+                        &msg.file_name,
+                        msg_idx_1,
+                        &format!("export.{}", code.to_lowercase()),
+                    );
+                }
+            };
+        let hash = sha256_hex(&final_bytes);
+        let orig_str = msg
+            .file_name
+            .as_deref()
+            .or_else(|| src_path.file_name().and_then(|n| n.to_str()));
+        let rel = reserve_non_emoji_media_rel(
+            kind,
+            orig_str,
+            &final_ext,
+            msg.sent_at_unix_ms,
+            utc_offset_minutes,
+            &hash,
+            file_names,
+        );
+        let target = conv_dir.join(&rel);
+        return match save_media_bytes(&target, &final_bytes) {
+            Ok(_) => MediaItemOutcome {
+                included: true,
+                attachment: Some((idx, rel.clone())),
+                manifest: ManifestItem {
+                    status: "included".to_string(),
+                    media_kind: Some(kind.to_string()),
+                    relative_path: Some(rel),
+                    original_filename: msg
+                        .file_name
+                        .clone()
+                        .or_else(|| src_path.file_name().map(|n| n.to_string_lossy().to_string())),
+                    message_index_1based: Some(msg_idx_1),
+                    note: None,
+                    error_code: None,
+                },
+            },
+            Err(_) => make_media_error_manifest(
+                "write_failed",
+                kind,
+                &msg.file_name,
+                msg_idx_1,
+                "export.media_write_failed",
+            ),
+        };
+    }
+
+    let final_ext = if ext_lower.is_empty() {
+        default_ext_for_kind(kind).to_string()
+    } else {
+        ext_lower
+    };
+    let Ok(hash) = sha256_file_streaming(&src_path) else {
+        return make_media_error_manifest(
+            "read_failed",
+            kind,
+            &msg.file_name,
+            msg_idx_1,
+            "export.media_read_failed",
+        );
+    };
+    let orig_str = msg
+        .file_name
+        .as_deref()
+        .or_else(|| src_path.file_name().and_then(|n| n.to_str()));
+    let rel = reserve_non_emoji_media_rel(
+        kind,
+        orig_str,
+        &final_ext,
+        msg.sent_at_unix_ms,
+        utc_offset_minutes,
+        &hash,
+        file_names,
+    );
+    let target = conv_dir.join(&rel);
+    match copy_media_file_atomic(&src_path, &target) {
+        Ok(_) => MediaItemOutcome {
+            included: true,
+            attachment: Some((idx, rel.clone())),
+            manifest: ManifestItem {
+                status: "included".to_string(),
+                media_kind: Some(kind.to_string()),
+                relative_path: Some(rel),
+                original_filename: msg
+                    .file_name
+                    .clone()
+                    .or_else(|| src_path.file_name().map(|n| n.to_string_lossy().to_string())),
+                message_index_1based: Some(msg_idx_1),
+                note: None,
+                error_code: None,
+            },
+        },
+        Err(_) => make_media_error_manifest(
+            "write_failed",
+            kind,
+            &msg.file_name,
+            msg_idx_1,
+            "export.media_write_failed",
+        ),
+    }
+}
+
 pub(crate) fn process_media_for_messages(
     acc: &StoredAccount,
     layout: &AccountDbLayout,
@@ -1224,15 +2245,17 @@ pub(crate) fn process_media_for_messages(
     messages: &[ParsedMessage],
     conv_dir: &Path,
     requested_kinds: &[String],
-    hardlinks: &HashMap<String, PathBuf>,
+    media_index: &LocalMediaIndex,
     avatar_contacts: Option<&HashMap<String, ContactRow>>,
+    utc_offset_minutes: i32,
 ) -> (u32, u32, Vec<ManifestItem>, HashMap<usize, String>) {
-    let mut included = 0u32;
-    let mut failed = 0u32;
-    let mut manifest_items = Vec::new();
-    let mut msg_attachments = HashMap::new();
     let requested: HashSet<&str> = requested_kinds.iter().map(|s| s.as_str()).collect();
     let conv_md5 = md5_hex(conv_id);
+    let file_names = FileNameRegistry::default();
+
+    let mut work_items: Vec<(usize, &'static str)> = Vec::new();
+    let mut voice_keys: Vec<(i64, i32)> = Vec::new();
+    let mut active_kinds: HashSet<&'static str> = HashSet::new();
 
     for (idx, msg) in messages.iter().enumerate() {
         let media_kind = match msg.export_kind {
@@ -1249,163 +2272,115 @@ pub(crate) fn process_media_for_messages(
         if !requested.contains(kind) {
             continue;
         }
-        let msg_idx_1 = (idx + 1) as u64;
-
+        active_kinds.insert(kind);
         if kind == "voice" {
-            if let Some(blob) = read_voice_blob(
-                layout,
-                acc.database_key_hex.as_deref(),
-                &acc.per_db_keys,
-                Some(snap_dir),
-                conv_id,
-                msg.server_id,
-                msg.local_id,
-            ) {
-                let hash = sha256_hex(&blob);
-                let rel = format!("media/voice/{hash}.silk");
-                let target = conv_dir.join(&rel);
-                if save_media_bytes(&target, &blob).is_ok() {
-                    included += 1;
-                    msg_attachments.insert(idx, rel.clone());
-                    manifest_items.push(ManifestItem {
-                        status: "included".to_string(),
-                        media_kind: Some("voice".to_string()),
-                        relative_path: Some(rel),
-                        original_filename: msg.file_name.clone(),
-                        message_index_1based: Some(msg_idx_1),
-                        note: Some("voice_original_format".to_string()),
-                        error_code: None,
-                    });
-                    continue;
-                }
-            }
-            failed += 1;
-            manifest_items.push(ManifestItem {
-                status: "not_found".to_string(),
-                media_kind: Some("voice".to_string()),
-                relative_path: None,
-                original_filename: msg.file_name.clone(),
-                message_index_1based: Some(msg_idx_1),
-                note: None,
-                error_code: Some("export.media_not_found".to_string()),
-            });
-            continue;
+            voice_keys.push((msg.server_id, msg.local_id));
         }
+        work_items.push((idx, kind));
+    }
 
-        let mut resolved_path: Option<PathBuf> = None;
-        for md5 in &msg.media_md5s {
-            if let Some(p) = hardlinks.get(&md5.to_lowercase()) {
-                resolved_path = Some(p.clone());
-                break;
-            }
-            if let Some(p) = probe_attach_path(&layout.account_dir, &conv_md5, kind, md5) {
-                resolved_path = Some(p);
-                break;
-            }
+    for kind in active_kinds {
+        let _ = fs::create_dir_all(conv_dir.join("media").join(kind));
+    }
+
+    let voice_blobs = if voice_keys.is_empty() {
+        ConversationVoiceBlobs::default()
+    } else {
+        read_conversation_voice_blobs(
+            layout,
+            acc.database_key_hex.as_deref(),
+            &acc.per_db_keys,
+            Some(snap_dir),
+            conv_id,
+            &voice_keys,
+        )
+    };
+
+    let worker_count = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(work_items.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let mut outcomes: Vec<(usize, MediaItemOutcome)> = Vec::with_capacity(work_items.len());
+
+    if work_items.len() <= 1 || worker_count <= 1 {
+        for (work_idx, &(idx, kind)) in work_items.iter().enumerate() {
+            outcomes.push((
+                work_idx,
+                process_single_media_item(
+                    acc,
+                    layout,
+                    &conv_md5,
+                    conv_dir,
+                    media_index,
+                    &voice_blobs,
+                    &file_names,
+                    utc_offset_minutes,
+                    idx,
+                    &messages[idx],
+                    kind,
+                ),
+            ));
         }
-        if resolved_path.is_none() {
-            if let Some(ref fname) = msg.file_name {
-                resolved_path = probe_named_file(&layout.account_dir, fname);
+    } else {
+        let worker_batches: Vec<Vec<(usize, MediaItemOutcome)>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(s.spawn(|| {
+                    let mut local_out = Vec::new();
+                    loop {
+                        let work_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if work_idx >= work_items.len() {
+                            break;
+                        }
+                        let (idx, kind) = work_items[work_idx];
+                        local_out.push((
+                            work_idx,
+                            process_single_media_item(
+                                acc,
+                                layout,
+                                &conv_md5,
+                                conv_dir,
+                                media_index,
+                                &voice_blobs,
+                                &file_names,
+                                utc_offset_minutes,
+                                idx,
+                                &messages[idx],
+                                kind,
+                            ),
+                        ));
+                    }
+                    local_out
+                }));
             }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for batch in worker_batches {
+            outcomes.extend(batch);
         }
+        outcomes.sort_by_key(|(work_idx, _)| *work_idx);
+    }
 
-        let Some(src_path) = resolved_path else {
-            failed += 1;
-            manifest_items.push(ManifestItem {
-                status: "not_found".to_string(),
-                media_kind: Some(kind.to_string()),
-                relative_path: None,
-                original_filename: msg.file_name.clone(),
-                message_index_1based: Some(msg_idx_1),
-                note: None,
-                error_code: Some("export.media_not_found".to_string()),
-            });
-            continue;
-        };
+    let mut included = 0u32;
+    let mut failed = 0u32;
+    let mut manifest_items = Vec::with_capacity(outcomes.len());
+    let mut msg_attachments = HashMap::new();
 
-        let Ok(raw_bytes) = fs::read(&src_path) else {
-            failed += 1;
-            manifest_items.push(ManifestItem {
-                status: "read_failed".to_string(),
-                media_kind: Some(kind.to_string()),
-                relative_path: None,
-                original_filename: msg.file_name.clone(),
-                message_index_1based: Some(msg_idx_1),
-                note: None,
-                error_code: Some("export.media_read_failed".to_string()),
-            });
-            continue;
-        };
-
-        let ext_lower = src_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let (final_bytes, final_ext) = if ext_lower == "dat" || kind == "image" {
-            match decrypt_dat_bytes(&raw_bytes, acc.image_xor_key, acc.image_aes_key.as_deref()) {
-                Ok(dec) => (dec.bytes, dec.ext.to_string()),
-                Err(code) => {
-                    failed += 1;
-                    manifest_items.push(ManifestItem {
-                        status: if code.contains("KEY") {
-                            "missing_key".to_string()
-                        } else {
-                            "invalid_payload".to_string()
-                        },
-                        media_kind: Some(kind.to_string()),
-                        relative_path: None,
-                        original_filename: msg.file_name.clone(),
-                        message_index_1based: Some(msg_idx_1),
-                        note: None,
-                        error_code: Some(format!("export.{}", code.to_lowercase())),
-                    });
-                    continue;
-                }
-            }
+    for (_, outcome) in outcomes {
+        if outcome.included {
+            included += 1;
         } else {
-            let ext = if ext_lower.is_empty() {
-                default_ext_for_kind(kind).to_string()
-            } else {
-                ext_lower
-            };
-            (raw_bytes, ext)
-        };
-
-        let hash = sha256_hex(&final_bytes);
-        let rel = format!("media/{kind}/{hash}.{final_ext}");
-        let target = conv_dir.join(&rel);
-        match save_media_bytes(&target, &final_bytes) {
-            Ok(_) => {
-                included += 1;
-                msg_attachments.insert(idx, rel.clone());
-                manifest_items.push(ManifestItem {
-                    status: "included".to_string(),
-                    media_kind: Some(kind.to_string()),
-                    relative_path: Some(rel),
-                    original_filename: msg
-                        .file_name
-                        .clone()
-                        .or_else(|| src_path.file_name().map(|n| n.to_string_lossy().to_string())),
-                    message_index_1based: Some(msg_idx_1),
-                    note: None,
-                    error_code: None,
-                });
-            }
-            Err(_) => {
-                failed += 1;
-                manifest_items.push(ManifestItem {
-                    status: "write_failed".to_string(),
-                    media_kind: Some(kind.to_string()),
-                    relative_path: None,
-                    original_filename: msg.file_name.clone(),
-                    message_index_1based: Some(msg_idx_1),
-                    note: None,
-                    error_code: Some("export.media_write_failed".to_string()),
-                });
-            }
+            failed += 1;
         }
+        if let Some((idx, rel)) = outcome.attachment {
+            msg_attachments.insert(idx, rel);
+        }
+        manifest_items.push(outcome.manifest);
     }
 
     if let Some(contacts) = avatar_contacts {
@@ -1437,14 +2412,78 @@ pub(crate) fn process_media_for_messages(
     (included, failed, manifest_items, msg_attachments)
 }
 
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_sibling_path(target: &Path) -> std::io::Result<PathBuf> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent dir")
+    })?;
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(".weflow-tmp-{}-{seq}", std::process::id())))
+}
+
 fn save_media_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if target.exists() {
+        return Ok(());
+    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     if target.exists() {
         return Ok(());
     }
-    fs::write(target, bytes)
+    let tmp = temp_sibling_path(target)?;
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        if target.exists() {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn sha256_file_streaming(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn copy_media_file_atomic(src: &Path, target: &Path) -> std::io::Result<()> {
+    if target.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if target.exists() {
+        return Ok(());
+    }
+    let tmp = temp_sibling_path(target)?;
+    if let Err(e) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        if target.exists() {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn default_ext_for_kind(kind: &str) -> &'static str {
@@ -1457,64 +2496,45 @@ fn default_ext_for_kind(kind: &str) -> &'static str {
     }
 }
 
-fn probe_attach_path(account_dir: &Path, conv_md5: &str, kind: &str, md5: &str) -> Option<PathBuf> {
-    let md5_lower = md5.trim().to_lowercase();
+fn probe_direct_attach_path(
+    account_dir: &Path,
+    conv_md5: &str,
+    kind: &str,
+    md5: &str,
+) -> Option<PathBuf> {
+    let md5_lower = md5.trim().to_ascii_lowercase();
     if md5_lower.len() < 16 {
         return None;
     }
-    let dirs: Vec<PathBuf> = match kind {
-        "image" => vec![
+    let dirs: &[PathBuf] = match kind {
+        "image" => &[
             account_dir.join("msg/attach").join(conv_md5),
             account_dir.join("FileStorage/MsgAttach").join(conv_md5),
         ],
-        "video" => vec![
+        "video" => &[
             account_dir.join("msg/video"),
             account_dir.join("FileStorage/Video"),
         ],
-        "file" => vec![
+        "file" => &[
             account_dir.join("msg/file"),
             account_dir.join("FileStorage/File"),
         ],
-        _ => vec![account_dir.join("msg/attach").join(conv_md5)],
+        _ => &[account_dir.join("msg/attach").join(conv_md5)],
+    };
+    let exts: &[&str] = if kind == "video" {
+        &["", ".mp4", ".mov"]
+    } else {
+        &["", ".dat", ".jpg", ".png", ".gif", ".mp4"]
     };
 
     for dir in dirs {
         if !dir.is_dir() {
             continue;
         }
-        for ext in ["", ".dat", ".jpg", ".png", ".gif", ".mp4"] {
+        for ext in exts {
             let direct = dir.join(format!("{md5_lower}{ext}"));
             if direct.is_file() {
                 return Some(direct);
-            }
-        }
-        for entry in walkdir::WalkDir::new(&dir).max_depth(4).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                if name.contains(&md5_lower) {
-                    return Some(entry.into_path());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn probe_named_file(account_dir: &Path, file_name: &str) -> Option<PathBuf> {
-    if Path::new(file_name)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
-    {
-        return None;
-    }
-    for sub in ["msg/file", "FileStorage/File"] {
-        let root = account_dir.join(sub);
-        if !root.is_dir() {
-            continue;
-        }
-        for entry in walkdir::WalkDir::new(root).max_depth(4).into_iter().flatten() {
-            if entry.file_type().is_file() && entry.file_name().to_string_lossy() == file_name {
-                return Some(entry.into_path());
             }
         }
     }
@@ -1792,6 +2812,25 @@ fn escape_html(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn encode_relative_url_path(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len());
+    for &b in rel.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn display_attachment_basename(rel: &str) -> &str {
+    Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel)
+}
+
 fn write_html(
     path: &Path,
     acc: &StoredAccount,
@@ -1841,12 +2880,19 @@ h1 {{ font-size: 20px; margin: 0 0 16px; }}
         )
         .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         if let Some(rel) = attachments.get(&idx) {
-            let esc_rel = escape_html(rel);
+            let esc_url = escape_html(&encode_relative_url_path(rel));
+            let esc_label = escape_html(display_attachment_basename(rel));
             let media_tag = match msg.export_kind {
-                "image" | "emoji" => format!(r#"<img src="{esc_rel}" alt="image" />"#),
-                "video" => format!(r#"<video controls src="{esc_rel}"></video>"#),
-                "voice" => format!(r#"<a href="{esc_rel}">[语音文件: {esc_rel}]</a>"#),
-                _ => format!(r#"<a href="{esc_rel}">[附件: {esc_rel}]</a>"#),
+                "image" | "emoji" => format!(r#"<img src="{esc_url}" alt="image" />"#),
+                "video" => format!(r#"<video controls src="{esc_url}"></video>"#),
+                "voice" => {
+                    if rel.ends_with(".mp3") || rel.ends_with(".wav") || rel.ends_with(".ogg") {
+                        format!(r#"<audio controls src="{esc_url}"></audio>"#)
+                    } else {
+                        format!(r#"<a href="{esc_url}">[语音文件: {esc_label}]</a>"#)
+                    }
+                }
+                _ => format!(r#"<a href="{esc_url}">[附件: {esc_label}]</a>"#),
             };
             writeln!(f, r#"<div class="media">{media_tag}</div>"#)
                 .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
@@ -1878,10 +2924,14 @@ fn write_markdown(
             .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         writeln!(f, "{}\n", text).map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         if let Some(rel) = attachments.get(&idx) {
+            let encoded = encode_relative_url_path(rel);
             if matches!(msg.export_kind, "image" | "emoji") {
-                writeln!(f, "![]({rel})\n")
+                writeln!(f, "![]({encoded})\n")
             } else {
-                writeln!(f, "[附件]({rel})\n")
+                let label = display_attachment_basename(rel)
+                    .replace('[', "\\[")
+                    .replace(']', "\\]");
+                writeln!(f, "[{label}]({encoded})\n")
             }
             .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
         }
@@ -2180,4 +3230,68 @@ fn write_weclone_json(
         .map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
     fs::write(path, serialized).map_err(|_| EngineError::internal("EXPORT_WRITE_FAILED"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_original_filename_cases() {
+        assert_eq!(
+            sanitize_original_filename("folder/项目方案 v2:最终版?.pdf", "bin"),
+            Some(("项目方案 v2_最终版_".to_string(), "pdf".to_string()))
+        );
+        assert_eq!(
+            sanitize_original_filename("...hidden_doc", "docx"),
+            Some(("hidden_doc".to_string(), "docx".to_string()))
+        );
+        assert_eq!(
+            sanitize_original_filename("0123456789abcdef0123456789abcdef.pdf", "pdf"),
+            None
+        );
+        let long_cn = "测试文件名".repeat(50) + ".xlsx";
+        let (stem, ext) = sanitize_original_filename(&long_cn, "bin").unwrap();
+        assert_eq!(ext, "xlsx");
+        assert!(stem.len() <= 180);
+    }
+
+    #[test]
+    fn test_file_name_registry_dedup_and_collision() {
+        let reg = FileNameRegistry::default();
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        assert_eq!(
+            reg.reserve(Some("Report 2026.pdf"), "pdf", 1_700_000_000_000, 480, h1),
+            "media/file/Report 2026.pdf"
+        );
+        // Same content + different case reuses exact canonical path.
+        assert_eq!(
+            reg.reserve(Some("report 2026.pdf"), "pdf", 1_700_000_001_000, 480, h1),
+            "media/file/Report 2026.pdf"
+        );
+        // Different content + colliding case gets 8-char hash suffix.
+        assert_eq!(
+            reg.reserve(Some("report 2026.pdf"), "pdf", 1_700_000_002_000, 480, h2),
+            "media/file/report 2026_bbbbbbbb.pdf"
+        );
+    }
+
+    #[test]
+    fn test_timestamp_and_url_encoding() {
+        assert_eq!(format_ts_filename(0, 480), None);
+        assert_eq!(
+            format_ts_filename(1_700_000_000_000, 480),
+            Some("20231115_061320".to_string())
+        );
+        assert_eq!(
+            build_timestamped_media_rel("image", 1_700_000_000_000, 480, "12345678abcdef", "jpg"),
+            "media/image/20231115_061320_12345678.jpg"
+        );
+        assert_eq!(
+            encode_relative_url_path("media/file/方案 #1 (最终).pdf"),
+            "media/file/%E6%96%B9%E6%A1%88%20%231%20%28%E6%9C%80%E7%BB%88%29.pdf"
+        );
+    }
 }
