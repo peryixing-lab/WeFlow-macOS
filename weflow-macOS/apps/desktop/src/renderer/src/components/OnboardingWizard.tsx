@@ -236,6 +236,9 @@ export function OnboardingWizard({ onComplete, onCancel }: Props) {
               void navigator.clipboard.writeText(publicDiagnosticCode(error)).then(() => setCopyNotice('错误码已复制。'), () => setCopyNotice('复制失败，请展开错误详情手动复制。'))
             }}>复制错误码</button></div>{copyNotice && <p role="status">{copyNotice}</p>}</>}</>}
             {error && /^(?:ACCOUNT_KEY_REQUIRED|ACCOUNT_DATABASE_KEY_REQUIRED|ACCOUNT_NATIVE_OPEN_KEY_REJECTED|NATIVE_WCDB_OPEN_KEY_REJECTED)$/.test(error) && <div className="setup-source-actions"><button className="setup-button" type="button" disabled={controlsBusy} onClick={() => void connect(true)}>重新获取数据库密钥</button></div>}
+            {error === 'ACCOUNT_SOURCE_IDENTITY_CHANGED' && !manual && <div className="setup-source-actions">
+              <button className="setup-button" type="button" disabled={controlsBusy} onClick={() => toggleSourcePanel('key')}>重新验证数据库</button>
+            </div>}
             {removalNotice && <p className="setup-note" role="status">{removalNotice}</p>}
             {accounts.filter(account => account.removalPending).map(account => <div key={account.id} className="setup-source-panel">
                 <p className="setup-note" role="status">“{account.displayName || account.subjectId}”的上一次移除尚未完成。可以继续移除，或选择其他账号连接。</p>

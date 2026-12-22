@@ -11,6 +11,11 @@ describe('onboarding diagnostics catalog', () => {
     assert.equal(isKnownErrorCode('ACCOUNT_HANDLE_NOT_OPEN'), true)
   })
 
+  it('distinguishes a replaced database from a failed legacy migration', () => {
+    assert.match(diagnose('Error: ACCOUNT_SOURCE_IDENTITY_CHANGED').action, /重新验证/)
+    assert.match(diagnose('ACCOUNT_IDENTITY_MIGRATION_FAILED').action, /重新检测连接/)
+  })
+
   it('falls back for unknown codes without leaking internals', () => {
     const diagnosis = diagnose('SOME_FUTURE_INTERNAL_CODE')
     assert.equal(diagnosis.title, '未收录的错误码')

@@ -14,7 +14,7 @@ const releaseBin = join(root, 'engine', 'target', 'release', 'weflow-lite-runtim
 const payloadDir = join(root, 'apps', 'desktop', 'resources', 'runtime', 'runtime-payload')
 const stagedBin = join(payloadDir, 'weflow-lite-runtime-release')
 
-const build = spawnSync('cargo', ['build', '--release', '--manifest-path', manifestPath], {
+const build = spawnSync('cargo', ['build', '--locked', '--release', '--manifest-path', manifestPath], {
   cwd: root,
   stdio: 'inherit'
 })

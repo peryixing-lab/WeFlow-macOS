@@ -50,6 +50,18 @@
 - **年度报告与双人报告**：快速统计私聊、群聊、全年高频联系人、互动时间线与双人专属互动报告。
 - **独立命令行引擎（CLI）**：除桌面应用外，内置的 Rust 引擎也可在终端独立执行密钥提取、批量解密 SQLCipher 4 数据库与聊天导出。
 
+## 升级到 1.7.0
+
+请退出旧版，用本项目构建的新版替换应用，保留原数据目录。下载后把安装包和同名校验文件放在同一目录，在该目录执行以下命令。下载 ZIP 时请改用对应的 `.zip.sha256` 文件。
+
+```bash
+shasum -a 256 -c WeFlow-Lite-1.7.0-arm64.dmg.sha256
+```
+
+- 首次打开旧账号时，本地引擎会先只读验证会话数据库。迁移未通过时保留原登记，恢复原目录访问后可重新检测。
+- 若同一路径的数据库文件被替换，应用会暂停使用原连接。恢复原文件后可以继续使用。确认要使用新库时，请先核对账号和目录，再选择“重新验证数据库”。
+- **确认换库后**，新版使用独立的快照目录，暂停该账号的定时导出，外部应用需要重新授权。普通聊天写入不会触发换库提示。
+
 ## 系统要求
 
 - **设备与系统**：macOS（Apple Silicon：`M1` / `M2` / `M3` / `M4` 等 `arm64` 机型）
@@ -165,7 +177,8 @@ sudo ./apps/desktop/resources/runtime/runtime-payload/weflow-lite-runtime-releas
 ### 常用命令
 
 ```bash
-# 安装依赖
+# 从仓库根目录进入 macOS 工程
+cd weflow-macOS
 pnpm install --frozen-lockfile
 
 # 运行 Rust 引擎单元测试与集成测试
@@ -183,7 +196,7 @@ npm run dev
 npm run package
 ```
 
-打包产物位于 `apps/desktop/release-lite/`（包含 `WeFlow-Lite-1.5.0-arm64.dmg`、`WeFlow-Lite-1.5.0-arm64.zip` 与 `mac-arm64/WeFlow-Lite.app`）。
+打包产物位于 `apps/desktop/release-lite/`（包含 `WeFlow-Lite-1.7.0-arm64.dmg`、`WeFlow-Lite-1.7.0-arm64.zip` 与 `mac-arm64/WeFlow-Lite.app`）。
 
 表情图像为可选本地资源，详情参见 [表情资源说明](apps/desktop/src/renderer/public/wxemoji/NOTICE.md)。
 

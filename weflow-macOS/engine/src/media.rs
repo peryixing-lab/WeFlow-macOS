@@ -17,7 +17,7 @@ use crate::protocol::alpha::engine::v1::{
 use crate::protocol::alpha::key::v1::ImageKeyCandidateEvidence;
 use crate::protocol::EngineError;
 use crate::vault::VaultStore;
-use crate::wcdb::inspect_layout;
+use crate::accounts::checked_layout;
 
 const V1_MAGIC: [u8; 6] = [0x07, 0x08, 0x56, 0x31, 0x08, 0x07];
 const V2_MAGIC: [u8; 6] = [0x07, 0x08, 0x56, 0x32, 0x08, 0x07];
@@ -606,34 +606,32 @@ pub fn handle_get_image_media_status(
         .read(|s| s.accounts.iter().find(|a| a.id == account_id).cloned())
         .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
 
-    let layout = inspect_layout(Path::new(&account.data_source_path)).ok();
+    let layout = checked_layout(vault, &account)?;
     let enabled = account.image_xor_key.is_some() || account.image_aes_key.is_some();
     let mut verified = false;
     let mut detected = enabled;
     let mut sample_uri = account.image_sample_uri.clone();
     let mut error_code = String::new();
 
-    if let Some(ref l) = layout {
-        let samples = find_sample_dat_files(&l.account_dir, 6);
-        if !samples.is_empty() {
-            detected = true;
-            if sample_uri.is_empty() {
-                sample_uri = samples[0].to_string_lossy().to_string();
-            }
-            if req.verify_sample && enabled {
-                let (checked, matched, _) = verify_samples(
-                    &l.account_dir,
-                    account.image_xor_key,
-                    account.image_aes_key.as_deref(),
-                );
-                verified = matched > 0;
-                if checked > 0 && matched == 0 {
-                    error_code = "IMAGE_KEY_VERIFICATION_FAILED".to_string();
-                }
-            }
-        } else if enabled {
-            verified = true;
+    let samples = find_sample_dat_files(&layout.account_dir, 6);
+    if !samples.is_empty() {
+        detected = true;
+        if sample_uri.is_empty() {
+            sample_uri = samples[0].to_string_lossy().to_string();
         }
+        if req.verify_sample && enabled {
+            let (checked, matched, _) = verify_samples(
+                &layout.account_dir,
+                account.image_xor_key,
+                account.image_aes_key.as_deref(),
+            );
+            verified = matched > 0;
+            if checked > 0 && matched == 0 {
+                error_code = "IMAGE_KEY_VERIFICATION_FAILED".to_string();
+            }
+        }
+    } else if enabled {
+        verified = true;
     }
 
     Ok(GetImageMediaStatusResponse {
@@ -656,7 +654,7 @@ pub fn handle_configure_image_key(
         .read(|s| s.accounts.iter().find(|a| a.id == account_id).cloned())
         .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
 
-    let layout = inspect_layout(Path::new(&account.data_source_path))?;
+    let layout = checked_layout(vault, &account)?;
 
     match mode {
         ImageKeyConfigureMode::Manual => {

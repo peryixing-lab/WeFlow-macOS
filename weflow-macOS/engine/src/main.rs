@@ -7,6 +7,7 @@ mod key_extract;
 mod media;
 mod protocol;
 mod schedules;
+mod source_identity;
 mod vault;
 mod wcdb;
 
@@ -619,6 +620,96 @@ mod tests {
             installation_id: new_uuid_v4(),
         };
         VaultStore::open(paths).unwrap()
+    }
+
+    #[test]
+    fn database_identity_survives_writes_and_blocks_replacement() {
+        let (_guard, root) = make_temp_dir("identity");
+        let vault = make_vault(&root);
+        let storage = root.join("wxid_test/db_storage");
+        fs::create_dir_all(storage.join("session")).unwrap();
+        let db = storage.join("session/session.db");
+        Connection::open(&db).unwrap()
+            .execute_batch("CREATE TABLE SessionTable (username TEXT)").unwrap();
+        let discover = || handle_discover_accounts(&vault, DiscoverAccountsRequest {
+            source_location: storage.to_string_lossy().to_string(),
+        }).unwrap().accounts.remove(0);
+        let account = discover();
+        assert!(account.ready);
+        Connection::open(&db).unwrap()
+            .execute_batch("INSERT INTO SessionTable VALUES ('test')").unwrap();
+        assert!(discover().ready);
+
+        // A different file at the same location, even a byte-for-byte copy.
+        let original = db.with_extension("original");
+        fs::rename(&db, &original).unwrap();
+        fs::copy(&original, &db).unwrap();
+        let blocked = discover();
+        assert_eq!(blocked.last_error_code, source_identity::CHANGED);
+        assert!(!blocked.ready && !blocked.usable && !blocked.selected);
+        assert_eq!(handle_list_accounts(&vault).accounts[0].handle_error_code, source_identity::CHANGED);
+        assert_eq!(accounts::require_open_account(&vault, &account.id).unwrap_err().code,
+                   source_identity::CHANGED);
+        assert_eq!(handle_select_account(&vault, crate::protocol::alpha::engine::v1::SelectAccountRequest {
+            account_id: account.id.clone(), ..Default::default()
+        }).unwrap_err().code, source_identity::CHANGED);
+
+        fs::rename(&original, &db).unwrap();
+        assert!(accounts::require_open_account(&vault, &account.id).is_ok());
+        assert_eq!(discover().id, account.id);
+
+        fs::rename(&db, &original).unwrap();
+        fs::copy(&original, &db).unwrap();
+        let confirm = || handle_import_database_key(&vault, ImportDatabaseKeyRequest {
+            account_id: account.id.clone(),
+            database_key: vec![0; 32],
+        });
+        let saved = vault.read(|s| s.accounts[0].clone());
+        fs::write(&db, [42; 128]).unwrap();
+        assert!(confirm().is_err());
+        assert_eq!(vault.read(|s| s.accounts[0].session_identity.clone()), saved.session_identity);
+        fs::copy(&original, &db).unwrap();
+        assert!(confirm().unwrap().account.unwrap().ready);
+        let rebound = vault.read(|s| s.accounts[0].clone());
+        assert_ne!(rebound.storage_id(), saved.storage_id());
+        assert!(accounts::require_open_account(&vault, &account.id).is_ok());
+    }
+
+    #[test]
+    fn legacy_identity_is_saved_only_after_validation() {
+        let (_guard, root) = make_temp_dir("migration");
+        let vault = make_vault(&root);
+        let storage = root.join("db_storage");
+        fs::create_dir_all(storage.join("session")).unwrap();
+        let db = storage.join("session/session.db");
+        fs::write(&db, [42; 128]).unwrap();
+        vault.mutate(|state| {
+            let mut old = serde_json::to_value(crate::vault::StoredAccount::default()).unwrap();
+            old.as_object_mut().unwrap().remove("session_identity");
+            old["id"] = "legacy".into();
+            old["usable"] = true.into();
+            old["data_source_path"] = storage.to_string_lossy().to_string().into();
+            state.accounts.push(serde_json::from_value(old).unwrap());
+            Ok(())
+        }).unwrap();
+        let file = root.join("vault/vault-state.enc");
+        let before = fs::read(&file).unwrap();
+        let failed = handle_list_accounts(&vault);
+        assert_eq!(failed.accounts[0].last_error_code, source_identity::MIGRATION_FAILED);
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(vault.read(|s| s.accounts[0].session_identity.is_none()));
+
+        fs::write(&db, []).unwrap();
+        Connection::open(&db).unwrap()
+            .execute_batch("CREATE TABLE SessionTable (username TEXT)").unwrap();
+        assert!(handle_list_accounts(&vault).accounts[0].usable);
+        let reopened = make_vault(&root);
+        assert_eq!(reopened.read(|s| s.accounts[0].session_identity.clone()),
+                   Some(source_identity::identify(&db).unwrap()));
+
+        fs::write(&file, b"invalid").unwrap();
+        assert!(VaultStore::open(vault.paths().clone()).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"invalid");
     }
 
     #[test]

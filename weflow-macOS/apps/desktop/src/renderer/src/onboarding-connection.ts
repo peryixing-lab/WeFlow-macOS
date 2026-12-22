@@ -71,6 +71,15 @@ export async function connectOnboardingAccount(
   const accountId = account.id
   if (account.removalPending) throw new Error('ACCOUNT_REMOVAL_IN_PROGRESS')
 
+  // An unavailable saved source is not a first-time connection. Never
+  // initiate a background retry or silently reuse the previous binding.
+  const failure = account.lastErrorCode || account.handleErrorCode
+  if (failure === 'ACCOUNT_IDENTITY_MIGRATION_FAILED' ||
+    (mode === 'auto' && ['ACCOUNT_SOURCE_IDENTITY_CHANGED', 'ACCOUNT_SOURCE_IDENTITY_INVALID',
+      'ACCOUNT_SOURCE_UNAVAILABLE', 'NATIVE_QUERY_SOURCE_UNAVAILABLE'].includes(failure))) {
+    throw new Error(failure)
+  }
+
   if (mode === 'manual') {
     request.onPhase?.('importing-key')
     const imported = await accounts.importDatabaseKey(accountId, databaseKeyHex)

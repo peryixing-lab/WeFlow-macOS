@@ -28,6 +28,7 @@ use crate::protocol::alpha::security::v1::{
     ApplicationLockAvailability, ApplicationLockHardwareProtection, ApplicationLockStatus,
 };
 use crate::protocol::EngineError;
+use crate::source_identity;
 use crate::vault::{new_uuid_v4, now_unix_ms, StoredAccount, VaultStore};
 use crate::wcdb::{
     clean_account_subject_id, detect_self_username, discover_storage_roots, inspect_layout,
@@ -187,19 +188,59 @@ pub fn handle_reset_application_lock(
     })
 }
 
+// Keep the original registration intact on disk. A temporarily disconnected
+// volume or a failed legacy probe must never overwrite a working binding.
+fn unavailable_account(acc: &StoredAccount, error: EngineError) -> Account {
+    let mut wire = to_wire_account(acc);
+    wire.selected = false;
+    wire.ready = false;
+    wire.usable = false;
+    wire.enabled = false;
+    wire.verified = false;
+    wire.state = AccountState::Degraded as i32;
+    wire.handle_state = AccountHandleState::Error as i32;
+    wire.active_handle_generation = 0;
+    wire.last_error_code = error.code.clone();
+    wire.handle_error_code = error.code;
+    wire
+}
+
+pub(crate) fn checked_layout(vault: &VaultStore, acc: &StoredAccount) -> Result<crate::wcdb::AccountDbLayout, EngineError> {
+    let layout = inspect_layout(Path::new(&acc.data_source_path))?;
+    let identity = source_identity::check(acc, &layout)?;
+    if acc.session_identity.is_none() && (acc.verified || acc.usable) {
+        vault.mutate(|state| {
+            let current = state.accounts.iter_mut()
+                .find(|a| a.id == acc.id && a.handle_generation == acc.handle_generation)
+                .ok_or_else(|| EngineError::validation(source_identity::MIGRATION_FAILED))?;
+            source_identity::confirm(&layout.session_db, &identity)?;
+            current.session_identity = Some(identity);
+            Ok(())
+        }).map_err(|_| EngineError::validation(source_identity::MIGRATION_FAILED))?;
+    }
+    Ok(layout)
+}
+
 pub fn handle_list_accounts(vault: &VaultStore) -> ListAccountsResponse {
-    vault.read(|state| {
-        let selected_account_id = state
-            .accounts
-            .iter()
-            .find(|a| a.selected)
-            .map(|a| a.id.clone())
-            .unwrap_or_default();
-        ListAccountsResponse {
-            accounts: state.accounts.iter().map(to_wire_account).collect(),
-            selected_account_id,
+    let stored = vault.read(|state| state.accounts.clone());
+    let accounts: Vec<_> = stored.iter().map(|acc| {
+        // Listing should not scan every conversation shard on each refresh.
+        let result = if let Some(saved) = &acc.session_identity {
+            crate::wcdb::session_database(Path::new(&acc.data_source_path))
+                .and_then(|path| source_identity::confirm(&path, saved))
+        } else if acc.usable || acc.verified {
+            checked_layout(vault, acc).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(err) = result {
+            return unavailable_account(acc, err);
         }
-    })
+        to_wire_account(acc)
+    }).collect();
+    let selected_account_id = accounts.iter().find(|a| a.selected)
+        .map(|a| a.id.clone()).unwrap_or_default();
+    ListAccountsResponse { accounts, selected_account_id }
 }
 
 fn merge_vault_key_file(
@@ -305,6 +346,7 @@ pub fn handle_discover_accounts(
         .collect();
 
     let (accounts, selected_id) = vault.mutate(|state| {
+        let mut unavailable = HashMap::new();
         for root in &roots {
             let root_str = root.to_string_lossy().to_string();
             let layout = inspect_layout(root)?;
@@ -324,10 +366,17 @@ pub fn handle_discover_accounts(
                 .iter_mut()
                 .find(|a| a.data_source_path == root_str)
             {
+                let identity = match source_identity::check(existing, &layout) {
+                    Ok(identity) => identity,
+                    Err(err) => {
+                        unavailable.insert(existing.id.clone(), unavailable_account(existing, err));
+                        continue;
+                    }
+                };
                 let vault_key_path = vault
                     .paths()
                     .vault_dir
-                    .join(format!("keys-{}.json", existing.id));
+                    .join(format!("keys-{}.json", existing.storage_id()));
                 merge_vault_key_file(
                     &vault_key_path,
                     &mut existing.database_key_hex,
@@ -359,6 +408,8 @@ pub fn handle_discover_accounts(
                         None,
                     ) {
                         drop(conn);
+                        source_identity::confirm(&layout.session_db, &identity)?;
+                        existing.session_identity = Some(identity);
                         existing.usable = true;
                         existing.verified = true;
                         existing.last_error_code.clear();
@@ -368,6 +419,8 @@ pub fn handle_discover_accounts(
                 let mut acc = StoredAccount {
                     id: new_uuid_v4(),
                     data_source_path: root_str,
+                    session_identity: None,
+                    storage_id: None,
                     source_profile: folder_name,
                     subject_id: subject_id.clone(),
                     display_name: subject_id,
@@ -390,6 +443,7 @@ pub fn handle_discover_accounts(
                     image_sample_uri: String::new(),
                 };
                 if acc.database_key_hex.is_some() || !acc.per_db_keys.is_empty() || plaintext {
+                    let identity = source_identity::identify(&layout.session_db)?;
                     if let Ok(conn) = open_db_readonly(
                         &layout.session_db,
                         &layout.storage_root,
@@ -398,6 +452,8 @@ pub fn handle_discover_accounts(
                         None,
                     ) {
                         drop(conn);
+                        source_identity::confirm(&layout.session_db, &identity)?;
+                        acc.session_identity = Some(identity);
                         acc.usable = true;
                         acc.verified = true;
                         acc.open = true;
@@ -412,12 +468,12 @@ pub fn handle_discover_accounts(
             .accounts
             .iter()
             .filter(|a| root_strs.contains(&a.data_source_path))
-            .map(to_wire_account)
+            .map(|a| unavailable.get(&a.id).cloned().unwrap_or_else(|| to_wire_account(a)))
             .collect();
         let selected = state
             .accounts
             .iter()
-            .find(|a| a.selected)
+            .find(|a| a.selected && !unavailable.contains_key(&a.id))
             .map(|a| a.id.clone())
             .unwrap_or_default();
         Ok((matched, selected))
@@ -469,20 +525,26 @@ pub fn handle_import_database_key(
         .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
 
     let layout = inspect_layout(Path::new(&acc_snapshot.data_source_path))?;
-    let (_, opt_per_db) = load_optional_user_keys(&layout);
-    let mut merged_per_db = acc_snapshot.per_db_keys.clone();
-    for (k, v) in opt_per_db {
-        merged_per_db.entry(k).or_insert(v);
+    let identity = source_identity::identify(&layout.session_db)?;
+    let replaced = acc_snapshot.session_identity.as_ref().is_some_and(|old| old != &identity);
+    let mut merged_per_db = HashMap::new();
+    if !replaced {
+        let (_, opt_per_db) = load_optional_user_keys(&layout);
+        merged_per_db = acc_snapshot.per_db_keys.clone();
+        for (k, v) in opt_per_db {
+            merged_per_db.entry(k).or_insert(v);
+        }
     }
 
-    let snap_dir = vault.paths().snapshot_root.join(&account_id);
+    let storage_id = if replaced { new_uuid_v4() } else { acc_snapshot.storage_id().to_string() };
+    let snap_dir = vault.paths().snapshot_root.join(&storage_id);
     // Verify the key opens session.db (read-only)
     open_db_readonly(
         &layout.session_db,
         &layout.storage_root,
         Some(&key_hex),
         &merged_per_db,
-        Some(&snap_dir),
+        if replaced { None } else { Some(&snap_dir) },
     )
     .map_err(|_| EngineError::validation("DATABASE_KEY_INVALID"))?;
 
@@ -492,6 +554,27 @@ pub fn handle_import_database_key(
             .iter_mut()
             .find(|a| a.id == account_id)
             .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
+        if acc.handle_generation != acc_snapshot.handle_generation {
+            return Err(EngineError::validation("ACCOUNT_DATA_KEY_STATE_CHANGED"));
+        }
+        source_identity::confirm(&layout.session_db, &identity)?;
+        acc.session_identity = Some(identity);
+        if replaced {
+            // A manual confirmation for a replacement must not inherit secrets
+            // or background access belonging to the previous database.
+            acc.storage_id = Some(storage_id);
+            acc.avatar_uri.clear();
+            acc.display_name.clone_from(&acc.subject_id);
+            acc.wcdb_passphrase_hex = None;
+            acc.image_aes_key = None;
+            acc.image_xor_key = None;
+            acc.image_sample_uri.clear();
+            state.schedules.iter_mut().filter(|s| s.account_id == account_id)
+                .for_each(|s| s.enabled = false);
+            for app in state.applications.iter_mut().filter(|a| a.account_id == account_id) {
+                app.revoked_at.get_or_insert_with(now_unix_ms);
+            }
+        }
         acc.database_key_hex = Some(key_hex);
         acc.per_db_keys = merged_per_db;
         acc.usable = true;
@@ -572,7 +655,8 @@ pub fn handle_acquire_database_key(
         }
     };
 
-    let snap_dir = vault.paths().snapshot_root.join(&account_id);
+    let identity = source_identity::check(&acc_snapshot, &layout)?;
+    let snap_dir = vault.paths().snapshot_root.join(acc_snapshot.storage_id());
     let plaintext = is_plaintext_sqlite(&layout.session_db);
 
     let (opt_key, opt_per_db) = load_optional_user_keys(&layout);
@@ -582,7 +666,7 @@ pub fn handle_acquire_database_key(
     }
     let mut candidate_key = acc_snapshot.database_key_hex.clone().or(opt_key);
 
-    let vault_key_path = vault.paths().vault_dir.join(format!("keys-{account_id}.json"));
+    let vault_key_path = vault.paths().vault_dir.join(format!("keys-{}.json", acc_snapshot.storage_id()));
     merge_vault_key_file(&vault_key_path, &mut candidate_key, &mut merged_per_db);
     let _ = sync_derived_shard_keys(
         &layout.storage_root,
@@ -893,6 +977,11 @@ pub fn handle_acquire_database_key(
             .iter_mut()
             .find(|a| a.id == account_id)
             .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
+        if acc.handle_generation != acc_snapshot.handle_generation {
+            return Err(EngineError::validation("ACCOUNT_DATA_KEY_STATE_CHANGED"));
+        }
+        source_identity::confirm(&layout.session_db, &identity)?;
+        acc.session_identity = Some(identity);
         if let Some(k) = candidate_key {
             acc.database_key_hex = Some(k);
         }
@@ -991,8 +1080,9 @@ pub fn handle_select_account(
         .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
 
     let layout = inspect_layout(Path::new(&acc_snapshot.data_source_path))?;
-    let snap_dir = vault.paths().snapshot_root.join(&account_id);
-    let vault_key_path = vault.paths().vault_dir.join(format!("keys-{account_id}.json"));
+    let identity = source_identity::check(&acc_snapshot, &layout)?;
+    let snap_dir = vault.paths().snapshot_root.join(acc_snapshot.storage_id());
+    let vault_key_path = vault.paths().vault_dir.join(format!("keys-{}.json", acc_snapshot.storage_id()));
     let (opt_key, opt_per_db) = load_optional_user_keys(&layout);
     let mut candidate_key = acc_snapshot.database_key_hex.clone().or(opt_key);
     let mut merged_per_db = acc_snapshot.per_db_keys.clone();
@@ -1030,6 +1120,8 @@ pub fn handle_select_account(
             .iter_mut()
             .find(|a| a.id == account_id)
             .ok_or_else(|| EngineError::not_found("ACCOUNT_NOT_FOUND"))?;
+        source_identity::confirm(&layout.session_db, &identity)?;
+        target.session_identity = Some(identity);
         if target.database_key_hex.is_none() {
             target.database_key_hex = candidate_key;
         }
@@ -1110,6 +1202,7 @@ pub fn handle_read_account_data_key(
         return Err(EngineError::validation("ACCOUNT_DATA_KEY_STATE_CHANGED"));
     }
 
+    checked_layout(vault, &acc)?;
     let (encoding, value) = match req.key_kind.as_str() {
         "database" => {
             let k = acc
@@ -1167,7 +1260,7 @@ pub fn require_open_account(
     if !acc.usable {
         return Err(EngineError::validation("ACCOUNT_HANDLE_NOT_OPEN"));
     }
-    let layout = inspect_layout(Path::new(&acc.data_source_path))?;
+    let layout = checked_layout(vault, &acc)?;
     if acc.wcdb_passphrase_hex.is_some() {
         let missing_msg_shard = layout.message_dbs.iter().any(|mdb| {
             let rel = mdb
@@ -1180,7 +1273,7 @@ pub fn require_open_account(
                 .any(|k| k.eq_ignore_ascii_case(&rel))
         });
         if missing_msg_shard {
-            let vault_key_path = vault.paths().vault_dir.join(format!("keys-{}.json", acc.id));
+            let vault_key_path = vault.paths().vault_dir.join(format!("keys-{}.json", acc.storage_id()));
             let derived = sync_derived_shard_keys(
                 &layout.storage_root,
                 acc.wcdb_passphrase_hex.as_deref(),
@@ -1200,7 +1293,7 @@ pub fn require_open_account(
             }
         }
     }
-    let snap = vault.paths().snapshot_root.join(&acc.id);
+    let snap = vault.paths().snapshot_root.join(acc.storage_id());
     Ok((acc, layout, snap))
 }
 

@@ -3,10 +3,11 @@ import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, realpath } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rename } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { transformSync } from 'esbuild'
@@ -24,7 +25,10 @@ import { encodeLengthDelimitedFrame, LengthDelimitedFrameDecoder } from './lengt
 
 const REPO_ROOT = new URL('../../../../', import.meta.url)
 const PROTOCOL_ROOT = new URL('generated/ts/', REPO_ROOT)
-const RUNTIME_BIN = new URL('../../resources/runtime/runtime-payload/weflow-lite-runtime-release', import.meta.url).pathname
+const packagedApp = process.env.WEFLOW_TEST_PACKAGED_APP
+const RUNTIME_BIN = packagedApp
+  ? join(packagedApp, 'Contents/Resources/runtime-payload/weflow-lite-runtime-release')
+  : fileURLToPath(new URL('../../resources/runtime/runtime-payload/weflow-lite-runtime-release', import.meta.url))
 
 const md5 = (value: string) => createHash('md5').update(value).digest('hex')
 
@@ -125,7 +129,7 @@ function createPlaintextWechatFixture(root: string): { accountDir: string } {
 }
 
 test('live compiled macOS Rust engine passes full Protobuf wire validation across all subsystems', {
-  skip: process.platform !== 'darwin' || !existsSync(RUNTIME_BIN),
+  skip: process.platform !== 'darwin' || (!packagedApp && !existsSync(RUNTIME_BIN)),
   timeout: 30_000
 }, async t => {
   const hooks = registerHooks({
@@ -166,7 +170,7 @@ test('live compiled macOS Rust engine passes full Protobuf wire validation acros
   const exportDir = join(base, 'exports')
   await Promise.all([dataDir, artifactDir, vaultDir, snapshotRoot, mediaCacheRoot, exportDir].map(d => mkdir(d, { recursive: true })))
 
-  chmodSync(RUNTIME_BIN, 0o755)
+  if (!packagedApp) chmodSync(RUNTIME_BIN, 0o755)
   const child = spawn(RUNTIME_BIN, [], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
@@ -231,16 +235,18 @@ test('live compiled macOS Rust engine passes full Protobuf wire validation acros
   }
 
   // 1. Hello + Capabilities
+  const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
   const hello = (await rpc({
     hello: {
       protocol: { major: 1, minor: 0 },
-      desktopVersion: '1.5.0',
+      desktopVersion: version,
       desktopBuildId: 'macos-e2e',
       clientNonce: new Uint8Array([1, 2, 3, 4]),
       bootstrapProof: new Uint8Array()
     }
   })).hello
   assert.ok(hello)
+  assert.equal(hello.components.find(c => c.component === 'weflow-lite-runtime')?.version, version)
   assert.equal(hello.supportsExportTimeRange, true)
   assert.ok(hello.supportedMethodIds.includes(120))
 
@@ -432,6 +438,18 @@ test('live compiled macOS Rust engine passes full Protobuf wire validation acros
 
   const revoked = (await rpc({ revokeIntegrationApplication: { applicationId: appId } })).revokeIntegrationApplication
   assert.equal(revoked?.revoked, true)
+
+  // The renderer must receive a specific, recoverable error instead of
+  // treating the replacement at the same path as an already open account.
+  const db = join(accountDir, 'db_storage', 'session', 'session.db')
+  await rename(db, db + '.original')
+  await copyFile(db + '.original', db)
+  const changed = (await rpc({ listAccounts: {} })).listAccounts!.accounts[0]
+  assert.equal(changed.id, accountId)
+  assert.equal(changed.usable, false)
+  assert.equal(changed.lastErrorCode, 'ACCOUNT_SOURCE_IDENTITY_CHANGED')
+  await rename(db + '.original', db)
+  assert.equal((await rpc({ listAccounts: {} })).listAccounts!.accounts[0].usable, true)
 
   // Clean shutdown via stdin EOF
   child.stdin.end()

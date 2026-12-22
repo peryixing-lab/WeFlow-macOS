@@ -1,11 +1,13 @@
-<h1 align="center">WeFlow</h1>
+<h1 align="center">WeFlow-macOS</h1>
+
+> **本分支的 Apple Silicon 应用在 [weflow-macOS](weflow-macOS/README.md) 下。** 开发和打包前请先执行 `cd weflow-macOS`。根目录的桌面端代码保留为上游公开源码对照，版本字段与上游一致。
 
 <p align="center">
   <img src="next.png" alt="app" width="90%">
 </p>
 
 <p align="center">
-  面向 Windows x64 的全本地微信聊天记录导出与年度报告的桌面应用
+  面向 Apple Silicon 的本地聊天记录导出与年度报告桌面应用
 </p>
 
 <p align="center">
@@ -27,16 +29,18 @@ WeFlow（WeFlow-Lite）是一款全本地微信聊天记录浏览、导出与年
 - **年度报告与双人报告**：生成个人年度聊天统计报告与双人互动统计报告。
 - **全本地隐私保护**：数据解析与存储均留在本机，无需把聊天内容传给外部服务。
 
-## 下载与使用
+## 下载与更新
 
-1. 前往 [GitHub Releases](https://github.com/hicccc77/WeFlow/releases) 下载最新的 `WeFlow-Lite-*-x64.zip`。
-2. 解压到本地目录后运行 `WeFlow-Lite.exe`。
-3. 首次使用时，保持电脑版微信处于登录状态，按界面引导连接账号并完成图片密钥获取。
-4. **系统要求**：Windows 10 / Windows 11（64 位 / x64）。
+- **macOS Apple Silicon** 请从[本项目发布页](https://github.com/peryixing-lab/WeFlow-macOS/releases)下载 `WeFlow-Lite-<version>-arm64.dmg` 或 `.zip`。退出旧版后替换应用，保留原有数据目录。自本分支 1.7.0 起，两个文件各附同名 `.sha256` 校验文件。
+- **Windows x64 和 Linux x64** 可从[原项目发布页](https://github.com/hicccc77/WeFlow/releases)分别下载 `WeFlow-Lite-<version>-x64-Setup.exe` 和 `WeFlow-Lite-<version>-linux-x64.tar.gz`，并核对同名校验文件。
+
+## 1.7.0 同步范围
+
+[上游公开差异](https://github.com/hicccc77/WeFlow/compare/ec96b47...44ec778)仅包含发布工作流和下载说明。本分支根据 Linux 发行版可观察到的账号提示，在自己的 Rust 引擎中实现数据库文件变更检查和旧账号迁移保护。macOS 安装包从本仓库源码构建，不镜像上游安装包。具体行为见[升级说明](weflow-macOS/README.md#升级到-170)。
 
 ## 本地开发
 
-环境要求：Node.js 24、仓库固定的 `pnpm` 版本，以及安装了 `grpcio-tools` 的 Python。
+macOS 构建步骤见[本分支开发文档](weflow-macOS/README.md#从源码构建与本地开发macos-apple-silicon)。以下命令适用于根目录的上游对照工程，需 Node.js 24、仓库固定的 `pnpm` 版本和安装了 `grpcio-tools` 的 Python。
 
 ```powershell
 corepack pnpm install --frozen-lockfile

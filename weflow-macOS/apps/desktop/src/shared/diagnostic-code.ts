@@ -4,7 +4,7 @@ import { diagnosticNumber } from './diagnostic-number.ts'
 import { LITE_RUNTIME_FILE_ACCESS_BLOCKED, LITE_RUNTIME_FILE_MISSING } from '../../../../contracts/security/lite-startup.ts'
 export { diagnosticNumber } from './diagnostic-number.ts'
 
-const codes = new Set<string>([...DIAGNOSTIC_CODES, '269845598108899'])
+const codes = new Set<string>([...DIAGNOSTIC_CODES, '269845598108899', diagnosticNumber('ACCOUNT_IDENTITY_MIGRATION_FAILED')])
 const runtimePreparationCodes = new Set([
   'LITE_RUNTIME_COMPONENT_REJECTED', LITE_RUNTIME_FILE_ACCESS_BLOCKED, LITE_RUNTIME_FILE_MISSING
 ])

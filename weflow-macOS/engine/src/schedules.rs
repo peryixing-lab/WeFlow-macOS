@@ -26,7 +26,7 @@ use crate::vault::{
     new_uuid_v4, now_unix_ms, StoredAccount, StoredAttempt, StoredRun, StoredSchedule,
     StoredScheduleOptions, VaultStore,
 };
-use crate::wcdb::{inspect_layout, CHAT_EXPORT_MESSAGE_TYPES};
+use crate::wcdb::CHAT_EXPORT_MESSAGE_TYPES;
 
 const MAX_SCHEDULE_INTERVAL_SECONDS: u64 = 2_678_400;
 const MIN_SCHEDULE_INTERVAL_SECONDS: u64 = 60;
@@ -644,20 +644,8 @@ fn execute_schedule_occurrence(
         .map(|a| a.occurrence_unix_ms)
         .unwrap_or(now);
 
-    if !account.usable {
-        record_failed_or_skipped_attempt(
-            vault,
-            schedule,
-            existing_attempt,
-            occurrence_ms,
-            "failed",
-            "account_unavailable",
-        )?;
-        return Ok(schedule.clone());
-    }
-
-    let layout = match inspect_layout(Path::new(&account.data_source_path)) {
-        Ok(l) => l,
+    let (current, layout, snap_dir) = match crate::accounts::require_open_account(vault, &account.id) {
+        Ok(open) => open,
         Err(_) => {
             record_failed_or_skipped_attempt(
                 vault,
@@ -670,7 +658,7 @@ fn execute_schedule_occurrence(
             return Ok(schedule.clone());
         }
     };
-    let snap_dir = vault.paths().snapshot_root.join(&account.id);
+    let account = &current;
 
     let run_id = new_uuid_v4();
     let artifact_run_dir = vault.paths().artifact_dir.join(&run_id);

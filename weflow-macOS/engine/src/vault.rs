@@ -100,6 +100,11 @@ pub fn new_uuid_v4() -> String {
 pub struct StoredAccount {
     pub id: String,
     pub data_source_path: String,
+    #[serde(default)]
+    pub session_identity: Option<String>,
+    // New namespace only after the user explicitly re-registers a replaced file.
+    #[serde(default)]
+    pub storage_id: Option<String>,
     pub source_profile: String,
     pub subject_id: String,
     pub display_name: String,
@@ -123,6 +128,12 @@ pub struct StoredAccount {
     pub image_aes_key: Option<Vec<u8>>,
     #[serde(default)]
     pub image_sample_uri: String,
+}
+
+impl StoredAccount {
+    pub fn storage_id(&self) -> &str {
+        self.storage_id.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,7 +253,7 @@ impl VaultStore {
         let key = load_or_create_root_key(&paths.root_key_file)?;
         let state_path = paths.vault_dir.join("vault-state.enc");
         let state = if state_path.exists() {
-            load_encrypted_state(&state_path, &key).unwrap_or_default()
+            load_encrypted_state(&state_path, &key)?
         } else {
             VaultState::default()
         };

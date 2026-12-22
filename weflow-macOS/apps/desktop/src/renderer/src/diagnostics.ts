@@ -46,13 +46,23 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   KEY_WORKER_BINARY_MISSING: {
     title: '取钥组件缺失',
-    cause: 'alpha-key-worker 可执行文件不在预期位置，安装可能不完整。',
+    cause: '找不到密钥辅助组件，安装可能不完整。',
     action: '重新安装或完整重启 WeFlow-Lite；开发环境用 pnpm dev 全量编译一次。'
   },
   ACCOUNT_KEY_REQUIRED: {
     title: '数据库密钥未导入',
     cause: '账号当前处于锁定状态：本次没有输入 64 位密钥，或上一次导入没有生效。',
     action: '在「连接微信」步骤输入 64 位十六进制密钥，再点“验证并连接”。'
+  },
+  ACCOUNT_SOURCE_IDENTITY_CHANGED: {
+    title: '数据库文件已更换',
+    cause: '当前目录中的数据库与上次验证的文件不同。已暂停使用原连接，本机保存的账号信息仍在。',
+    action: '请先核对账号和目录。用新数据库重新验证后，原定时导出将暂停，外部应用需要重新授权。'
+  },
+  ACCOUNT_IDENTITY_MIGRATION_FAILED: {
+    title: '旧账号的数据库验证未通过',
+    cause: '升级时无法确认当前文件与已保存的账号匹配，原有登记已保留。',
+    action: '确认原来的数据目录可以访问，再点“重新检测连接”。若仍然失败，请反馈错误码。'
   },
   ACCOUNT_SCHEMA_PROBE_REQUIRED: {
     title: '数据库布局校验未完成',
@@ -72,7 +82,7 @@ const CATALOG: Record<string, Diagnosis> = {
   ACCOUNT_NATIVE_OPEN_FAILED: {
     title: '原生打开数据库失败',
     cause: 'Native Host 打开数据库时失败，且没有给出更具体的原因（可能是密钥不匹配、文件被占用或组件异常）。',
-    action: '先点“重新打开”重试；仍失败时从日志里找 “account native open failed” 一行的 native_code 反馈。'
+    action: '先点“重新打开”重试。如果仍然失败，请导出运行日志并附上错误码反馈。'
   },
   ACCOUNT_NATIVE_OPEN_KEY_REJECTED: {
     title: '密钥无法解开该数据库',
@@ -101,7 +111,7 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   ACCOUNT_NATIVE_OPEN_BACKEND_UNAVAILABLE: {
     title: '数据库引擎组件不可用',
-    cause: 'SQLCipher 读取组件无法加载或初始化，通常是组件缺失、不配套或被安全软件拦截。',
+    cause: '数据库读取组件无法启动，请检查安装是否完整、组件版本是否匹配。',
     action: '用完整安装包重装 WeFlow-Lite，并为安装目录添加安全软件信任。'
   },
   ACCOUNT_NATIVE_OPEN_SCHEMA_UNSUPPORTED: {
@@ -146,7 +156,7 @@ const CATALOG: Record<string, Diagnosis> = {
   },
   DATABASE_KEY_WORKER_START_FAILED: {
     title: '取钥工作进程启动失败',
-    cause: 'alpha-key-worker 无法启动，可能被安全软件拦截。',
+    cause: '密钥辅助组件无法启动，可能被安全软件拦截。',
     action: '为 WeFlow-Lite 添加安全软件信任后重试。'
   },
   DATABASE_KEY_EVIDENCE_INVALID: {

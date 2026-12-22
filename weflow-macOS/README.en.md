@@ -50,6 +50,16 @@ Backing up and analyzing modern WeChat chat logs offline on macOS typically runs
 - **Annual & Two-Person Reports**: Quickly computes private/group chat stats, top contacts across the year, interaction timelines, and dedicated two-person interaction reports.
 - **Standalone CLI Engine**: Beyond the desktop app, the built-in Rust engine can run independently in your terminal for key extraction, batch SQLCipher 4 database decryption, and chat exports.
 
+## Upgrading to 1.7.0
+
+Quit the old app and replace it with the new build from this fork. Keep the existing data directory. To verify a downloaded archive, place its matching checksum beside it and run the following command in that folder.
+
+```bash
+shasum -a 256 -c WeFlow-Lite-1.7.0-arm64.dmg.sha256
+```
+
+For ZIP downloads, use the matching `.zip.sha256` file. The local Rust engine checks the session database before migrating a saved account. If verification fails, restore access to the original directory and refresh the account list. Replacing the file at the same path suspends use of the saved connection. Explicitly verifying a replacement starts a separate snapshot directory, pauses scheduled exports, and requires new authorization for external apps.
+
 ## System Requirements
 
 - **Hardware & OS**: macOS (Apple Silicon: `M1` / `M2` / `M3` / `M4` and other `arm64` Macs)
@@ -165,7 +175,8 @@ sudo ./apps/desktop/resources/runtime/runtime-payload/weflow-lite-runtime-releas
 ### Common Commands
 
 ```bash
-# Install dependencies
+# From the repository root
+cd weflow-macOS
 pnpm install --frozen-lockfile
 
 # Run Rust engine unit & integration tests
@@ -183,7 +194,7 @@ npm run dev
 npm run package
 ```
 
-Build artifacts are output to `apps/desktop/release-lite/` (including `WeFlow-Lite-1.5.0-arm64.dmg`, `WeFlow-Lite-1.5.0-arm64.zip`, and `mac-arm64/WeFlow-Lite.app`).
+Build artifacts are output to `apps/desktop/release-lite/` (including `WeFlow-Lite-1.7.0-arm64.dmg`, `WeFlow-Lite-1.7.0-arm64.zip`, and `mac-arm64/WeFlow-Lite.app`).
 
 Emoji graphics are optional local assets; see [Emoji Asset Notice](apps/desktop/src/renderer/public/wxemoji/NOTICE.md) for details.
 

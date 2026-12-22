@@ -216,17 +216,15 @@ pub fn has_session_db(storage_root: &Path) -> bool {
         || storage_root.join("session.db").is_file()
 }
 
+pub fn session_database(storage_root: &Path) -> Result<PathBuf, EngineError> {
+    [storage_root.join("session/session.db"), storage_root.join("session.db")]
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| EngineError::validation("NATIVE_QUERY_SOURCE_UNAVAILABLE"))
+}
+
 pub fn inspect_layout(storage_root: &Path) -> Result<AccountDbLayout, EngineError> {
-    if !storage_root.is_dir() {
-        return Err(EngineError::validation("NATIVE_QUERY_SOURCE_UNAVAILABLE"));
-    }
-    let session_db = if storage_root.join("session").join("session.db").is_file() {
-        storage_root.join("session").join("session.db")
-    } else if storage_root.join("session.db").is_file() {
-        storage_root.join("session.db")
-    } else {
-        return Err(EngineError::validation("NATIVE_QUERY_SOURCE_UNAVAILABLE"));
-    };
+    let session_db = session_database(storage_root)?;
 
     let account_dir = if storage_root
         .file_name()

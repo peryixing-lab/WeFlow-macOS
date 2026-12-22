@@ -134,7 +134,7 @@ fn test_subprocess_stdio_protobuf_roundtrip() {
         1,
         engine_client_frame::Request::Hello(HelloRequest {
             protocol: Some(ProtocolVersion { major: 1, minor: 0 }),
-            desktop_version: "1.5.0".to_string(),
+            desktop_version: env!("CARGO_PKG_VERSION").to_string(),
             desktop_build_id: "e2e".to_string(),
             client_nonce: vec![1, 2, 3],
             bootstrap_proof: Vec::new(),
@@ -146,6 +146,7 @@ fn test_subprocess_stdio_protobuf_roundtrip() {
         panic!("expected hello");
     };
     assert_eq!(h.supported_method_ids, SUPPORTED_METHOD_IDS);
+    assert_eq!(h.components[0].version, env!("CARGO_PKG_VERSION"));
     assert!(h.supports_export_time_range);
 
     let disc = send_recv(

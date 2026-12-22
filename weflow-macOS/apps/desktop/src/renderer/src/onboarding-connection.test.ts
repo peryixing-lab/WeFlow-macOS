@@ -99,6 +99,15 @@ describe('explicit onboarding account connection', () => {
     assert.deepEqual(phases, ['discovering', 'opening'])
   })
 
+  it('does not silently connect or acquire on a changed or unverified source', async () => {
+    for (const lastErrorCode of ['ACCOUNT_SOURCE_IDENTITY_CHANGED', 'ACCOUNT_IDENTITY_MIGRATION_FAILED']) {
+      const f = fixture({ discover: async () => [{ ...account('saved'), lastErrorCode }] })
+      await assert.rejects(connectOnboardingAccount({ sourceLocationId: 'fixture', mode: 'auto' }, f.bridge),
+        { message: lastErrorCode })
+      assert.deepEqual(f.calls, [])
+    }
+  })
+
   it('reports a saved-key open failure without silently starting another acquisition', async () => {
     const f = fixture({
       discover: async () => [{ ...account('saved'), usable: true }],

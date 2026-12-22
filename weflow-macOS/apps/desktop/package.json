@@ -1,6 +1,6 @@
 {
   "name": "@weflow-lite/desktop",
-  "version": "1.5.0",
+  "version": "1.7.0",
   "description": "WeFlow-Lite desktop",
   "private": true,
   "main": "out/main/index.js",
@@ -60,6 +60,7 @@
       "resetAdHocDarwinSignature": true
     },
     "afterPack": "./tools/electron-shell-after-pack.cjs",
+    "afterAllArtifactBuild": "./tools/release-checksums.cjs",
     "electronLanguages": [
       "zh-CN",
       "zh_CN",
