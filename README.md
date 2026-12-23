@@ -1,77 +1,81 @@
+<p align="center">
+  <img src="./weflow-macOS/docs/banner.png" alt="WeFlow-macOS" width="100%" />
+</p>
+
 <h1 align="center">WeFlow-macOS</h1>
 
-> **本分支的 Apple Silicon 应用在 [weflow-macOS](weflow-macOS/README.md) 下。** 开发和打包前请先执行 `cd weflow-macOS`。根目录的桌面端代码保留为上游公开源码对照，版本字段与上游一致。
-
 <p align="center">
-  <img src="next.png" alt="app" width="90%">
+  <strong>专为 macOS Apple Silicon 适配的全本地微信聊天记录提取、多格式导出与年度报告工具</strong>
 </p>
 
 <p align="center">
-  面向 Apple Silicon 的本地聊天记录导出与年度报告桌面应用
+  <a href="./weflow-macOS/README.md"><strong>简体中文完整文档</strong></a> · <a href="./weflow-macOS/README.en.md">English Documentation</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/hicccc77/WeFlow/stargazers"><img src="https://img.shields.io/github/stars/hicccc77/WeFlow?style=flat&label=Stars&labelColor=2A3B4C&color=60A5FA" alt="Stargazers"></a>
-  <a href="https://github.com/hicccc77/WeFlow/network/members"><img src="https://img.shields.io/github/forks/hicccc77/WeFlow?style=flat&label=Forks&labelColor=2A3B4C&color=60A5FA" alt="Forks"></a>
-  <a href="https://github.com/hicccc77/WeFlow/releases"><img src="https://img.shields.io/github/downloads/hicccc77/WeFlow/total?style=flat&label=Downloads&labelColor=2A3B4C&color=60A5FA" alt="Downloads"></a>
-  <br><br>
-  <a href="https://t.me/weflow_cc"><img src="https://img.shields.io/badge/Telegram-频道-60A5FA?style=flat&logo=telegram&logoColor=white&labelColor=2A3B4C&color=60A5FA" alt="Telegram Channel" style="height: 24px; vertical-align: middle;"></a>
-  <a href="https://star-history.com/#hicccc77/WeFlow"><img src="https://api.star-history.com/badge?repo=hicccc77/WeFlow&theme=dark" alt="Star History Rank" style="height: 30px; vertical-align: middle;"></a>
+  <a href="https://github.com/peryixing-lab/WeFlow-macOS/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/WeFlow-macOS?style=flat-square&label=Release&color=7C3AED" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111111?style=flat-square" alt="macOS Apple Silicon" />
+  <img src="https://img.shields.io/badge/Rust-SQLCipher%204%20%C2%B7%20WeChat%204.0--4.2%2B-8B5CF6?style=flat-square" alt="Rust SQLCipher 4 WeChat 4.0-4.2+" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-blue.svg?style=flat-square" alt="CC BY-NC-SA 4.0" /></a>
 </p>
 
-## 简介
+<p align="center">
+  <a href="https://github.com/peryixing-lab/WeFlow-macOS/releases/latest"><strong>下载 macOS 版</strong></a> ·
+  <a href="./weflow-macOS/README.md#安装与使用三步完成含关闭与恢复-sip-完整指南">安装与使用（含 SIP 指南）</a> ·
+  <a href="./weflow-macOS/README.md#朋友圈数据如何获取">朋友圈数据获取</a> ·
+  <a href="./weflow-macOS/README.md#独立命令行模式可选">CLI 模式</a> ·
+  <a href="./weflow-macOS/README.md#从源码构建与本地开发macos-apple-silicon">源码构建</a>
+</p>
 
-WeFlow（WeFlow-Lite）是一款全本地微信聊天记录浏览、导出与年度/双人统计分析桌面工具。所有数据解析、检索、统计与导出均在本地完成，不上传你的聊天数据与隐私信息。
+---
 
-## 主要功能
+> **项目源码位于 [`weflow-macOS/`](./weflow-macOS/) 目录。** 本仓库仅维护 macOS Apple Silicon 版本，开发和打包前请先执行 `cd weflow-macOS`。详细安装步骤、SIP 关闭与恢复指南、朋友圈数据说明与 CLI 用法请查阅 [完整中文文档](./weflow-macOS/README.md) 或 [English README](./weflow-macOS/README.en.md)。
 
-- **多格式聊天与媒体导出**：支持聊天记录导出，以及图片、语音、视频、表情和文件等媒体内容的本地整理与导出。
-- **年度报告与双人报告**：生成个人年度聊天统计报告与双人互动统计报告。
-- **全本地隐私保护**：数据解析与存储均留在本机，无需把聊天内容传给外部服务。
+## 核心特性
 
-## 下载与更新
+- **全本地只读与一键提取密钥**：基于 Rust 独立加解密引擎适配 WeChat 4.0 / 4.1 / 4.2+，采用 WAL 快照隔离、不修改微信原始数据库；首次提取派生全历史分片密钥并加密存入本地保险库后，即可**立即恢复完整 SIP** 长期日常使用。
+- **多格式聊天与媒体导出**：支持 `txt`、`csv`、`json`、`html`、`markdown`、`xlsx` 等多格式批量导出，并同步解密整理图片、语音、视频、文件与表情媒体。
+- **多维度年度报告与双人报告**：内置总年度报告、双人互动报告，以及单群/全群聊、朋友圈、表情包与多媒体、年度红包与转账账本、工作与生活平衡、多年编年史、分享与兴趣足迹、好友圈对比等 9 类年度专题报告。
+- **独立命令行引擎（CLI）**：内置 Rust 引擎支持在终端独立执行密钥提取、批量解密 SQLCipher 4 数据库与聊天导出。
 
-- **macOS Apple Silicon** 请从[本项目发布页](https://github.com/peryixing-lab/WeFlow-macOS/releases)下载 `WeFlow-Lite-<version>-arm64.dmg` 或 `.zip`。退出旧版后替换应用，保留原有数据目录。自本分支 1.7.0 起，两个文件各附同名 `.sha256` 校验文件。
-- **Windows x64 和 Linux x64** 可从[原项目发布页](https://github.com/hicccc77/WeFlow/releases)分别下载 `WeFlow-Lite-<version>-x64-Setup.exe` 和 `WeFlow-Lite-<version>-linux-x64.tar.gz`，并核对同名校验文件。
+## 下载与安装
 
-## 1.7.0 同步范围
+请前往 [Releases](https://github.com/peryixing-lab/WeFlow-macOS/releases) 下载适用于 **macOS Apple Silicon（arm64）** 的 `WeFlow-Lite-<version>-arm64.dmg` 或 `WeFlow-Lite-<version>-arm64.zip`（附同名 `.sha256` 校验文件）。
 
-[上游公开差异](https://github.com/hicccc77/WeFlow/compare/ec96b47...44ec778)仅包含发布工作流和下载说明。本分支根据 Linux 发行版可观察到的账号提示，在自己的 Rust 引擎中实现数据库文件变更检查和旧账号迁移保护。macOS 安装包从本仓库源码构建，不镜像上游安装包。具体行为见[升级说明](weflow-macOS/README.md#升级到-170)。
+完整安装、授权与升级说明见 [weflow-macOS/README.md](./weflow-macOS/README.md#安装与使用三步完成含关闭与恢复-sip-完整指南)。
 
-## 本地开发
+## 本地开发与构建
 
-macOS 构建步骤见[本分支开发文档](weflow-macOS/README.md#从源码构建与本地开发macos-apple-silicon)。以下命令适用于根目录的上游对照工程，需 Node.js 24、仓库固定的 `pnpm` 版本和安装了 `grpcio-tools` 的 Python。
+需安装 Xcode Command Line Tools、Rust / Cargo、Node.js 24 与 `pnpm`：
 
-```powershell
-corepack pnpm install --frozen-lockfile
-python -m pip install grpcio-tools==1.80.0
-npm run contracts:ts
-npm test
+```bash
+cd weflow-macOS
+pnpm install --frozen-lockfile
+npm run engine:build
 npm run dev
 ```
 
-表情图像是可选的本地资源，详情参见 [表情资源说明](apps/desktop/src/renderer/public/wxemoji/NOTICE.md)。
+更多测试与打包命令见 [源码构建与本地开发](./weflow-macOS/README.md#从源码构建与本地开发macos-apple-silicon)。
 
-## 开源协议
+## 仓库结构
 
-本项目基于 **CC BY-NC-SA 4.0** 协议发布，详情见 [LICENSE](LICENSE)。
+| 路径 | 说明 |
+| :--- | :--- |
+| [`weflow-macOS/`](./weflow-macOS/) | macOS Apple Silicon 完整源码（桌面端、Rust 独立引擎、Protobuf 契约、构建脚本与中英文文档） |
+| [`.github/workflows/release.yml`](./.github/workflows/release.yml) | macOS Apple Silicon 自动构建、测试与发布工作流 |
+| [`LICENSE`](./LICENSE) | 开源协议（CC BY-NC-SA 4.0） |
 
-## Star History
+## 开源协议与致谢
 
-<a href="https://www.star-history.com/#hicccc77/WeFlow&type=date&legend=top-left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=hicccc77/WeFlow&type=date&theme=dark&legend=top-left" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=hicccc77/WeFlow&type=date&legend=top-left" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=hicccc77/WeFlow&type=date&legend=top-left" />
-  </picture>
-</a>
+- 上游项目：[hicccc77/WeFlow](https://github.com/hicccc77/WeFlow)
+- 本项目基于 **CC BY-NC-SA 4.0** 协议发布，详情见 [LICENSE](./LICENSE)。
 
 <div align="center">
 
 ---
 
-**请负责任地使用本工具，遵守相关法律法规**
+**请负责任地使用本工具，仅用于备份与分析个人合法拥有的聊天记录，并遵守相关法律法规。**
 
-**本软件永久免费，严禁二次售卖，任何来自非官方渠道的使用者将不受支持，后果自负**
+**本软件永久免费、开源，严禁任何形式的倒卖或二次售卖。**
 
 </div>
