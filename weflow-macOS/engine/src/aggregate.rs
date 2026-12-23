@@ -11,8 +11,17 @@ use crate::protocol::alpha::engine::v1::{
     StartAggregateAnalysisResponse, WatchAggregateAnalysisRequest, WatchAggregateAnalysisResponse,
 };
 use crate::protocol::EngineError;
+use crate::aggregate_reports::{
+    classify_platform, extract_domain, extract_pat_events, serialize_chronicle_report,
+    serialize_circle_report, serialize_group_annual_report, serialize_groups_annual_report,
+    serialize_ledger_report, serialize_media_report, serialize_moments_report,
+    serialize_shares_report, serialize_worklife_report,
+};
+use crate::media::{EmojiResolveHint, EmoticonPreviewResolver};
 use crate::vault::{new_uuid_v4, now_unix_ms, StoredAccount, VaultStore};
 use crate::wcdb::{
+    classify_conversation_kind, collect_self_ids, extract_emoji_xml_meta, extract_xml_attr,
+    extract_xml_text, md5_hex, read_chatroom_member_names, read_contacts_all,
     read_conversations_all, read_sns_annual_stats, AccountDbLayout, ConversationRow,
     MessageReadMode, MessageShardPool, ParsedMessage, AGGREGATE_CATEGORY_IDS,
 };
@@ -48,14 +57,35 @@ pub fn handle_start_aggregate_analysis(
 ) -> Result<StartAggregateAnalysisResponse, EngineError> {
     let (acc, layout, snap) = require_open_account(vault, &req.account_id)?;
     let scope = req.scope;
-    if !(1..=6).contains(&scope) {
+    if !(1..=15).contains(&scope) {
         return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
     }
-    if scope == 2 || scope == 4 {
+    let mut target_ids: Vec<String> = Vec::new();
+    if scope == 15 {
+        if !req.conversation_id.trim().is_empty() || !req.excluded_conversation_ids.is_empty() {
+            return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
+        }
+        let mut seen = HashSet::new();
+        for raw in &req.target_conversation_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || !seen.insert(trimmed.to_string()) {
+                return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
+            }
+            target_ids.push(trimmed.to_string());
+        }
+        if !(2..=5).contains(&target_ids.len()) {
+            return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
+        }
+    } else if !req.target_conversation_ids.is_empty() {
+        return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
+    } else if scope == 2 || scope == 4 || scope == 7 {
         if req.conversation_id.trim().is_empty() || !req.excluded_conversation_ids.is_empty() {
             return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
         }
     } else if !req.conversation_id.trim().is_empty() {
+        return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
+    }
+    if (scope == 5 || scope == 8 || scope == 9) && !req.excluded_conversation_ids.is_empty() {
         return Err(EngineError::validation("ANALYSIS_OPTIONS_INVALID"));
     }
 
@@ -96,6 +126,7 @@ pub fn handle_start_aggregate_analysis(
     let (targets, excluded_count) = select_target_conversations(
         scope,
         req.conversation_id.trim(),
+        &target_ids,
         &all_convs,
         &excluded,
     );
@@ -183,14 +214,28 @@ pub fn handle_cancel_aggregate_analysis(
 }
 
 #[derive(Clone)]
-struct TargetConv {
-    id: String,
-    display_name: String,
+pub(crate) struct TargetConv {
+    pub(crate) id: String,
+    pub(crate) display_name: String,
 }
 
-fn select_target_conversations(
+fn is_direct_friend(c: &ConversationRow) -> bool {
+    let lower = c.id.trim().to_ascii_lowercase();
+    c.kind == 1
+        && !lower.ends_with("@chatroom")
+        && !lower.ends_with("@im.chatroom")
+        && classify_conversation_kind(&c.id, 0) == 1
+}
+
+fn is_group_chat(c: &ConversationRow) -> bool {
+    let lower = c.id.trim().to_ascii_lowercase();
+    c.kind == 2 || lower.ends_with("@chatroom") || lower.ends_with("@im.chatroom")
+}
+
+pub(crate) fn select_target_conversations(
     scope: i32,
     single_conv_id: &str,
+    multi_conv_ids: &[String],
     all_convs: &[ConversationRow],
     excluded: &HashSet<String>,
 ) -> (Vec<TargetConv>, usize) {
@@ -200,7 +245,7 @@ fn select_target_conversations(
         .collect();
 
     match scope {
-        2 | 4 => {
+        2 | 4 | 7 => {
             let name = name_lookup
                 .get(single_conv_id)
                 .copied()
@@ -213,12 +258,26 @@ fn select_target_conversations(
                 0,
             )
         }
-        1 | 3 => {
-            // private_chats & annual
+        9 => (Vec::new(), 0),
+        15 => {
+            let out = multi_conv_ids
+                .iter()
+                .map(|id| {
+                    let name = name_lookup.get(id.as_str()).copied().unwrap_or(id.as_str());
+                    TargetConv {
+                        id: id.clone(),
+                        display_name: clamp_display_name(name),
+                    }
+                })
+                .collect();
+            (out, 0)
+        }
+        1 | 3 | 10 | 13 => {
+            // direct friends only (exclude filehelper, system helpers, official accounts, groups)
             let mut out = Vec::new();
             let mut excl_cnt = 0usize;
             for c in all_convs {
-                if c.kind == 1 || !c.id.ends_with("@chatroom") {
+                if is_direct_friend(c) {
                     if excluded.contains(&c.id) {
                         excl_cnt += 1;
                     } else {
@@ -231,12 +290,12 @@ fn select_target_conversations(
             }
             (out, excl_cnt)
         }
-        5 => {
-            // mentions (group chats)
+        5 | 8 => {
+            // group chats only
             let mut out = Vec::new();
             let mut excl_cnt = 0usize;
             for c in all_convs {
-                if c.kind == 2 || c.id.ends_with("@chatroom") {
+                if is_group_chat(c) {
                     if excluded.contains(&c.id) {
                         excl_cnt += 1;
                     } else {
@@ -249,13 +308,18 @@ fn select_target_conversations(
             }
             (out, excl_cnt)
         }
-        6 => {
-            // footprint (both private & group chats)
+        6 | 11 | 12 | 14 => {
+            // direct friends & group chats (exclude filehelper, system helpers, official accounts)
             let mut out = Vec::new();
             let mut excl_cnt = 0usize;
             for c in all_convs {
+                let is_friend = is_direct_friend(c);
+                let is_group = is_group_chat(c);
+                if !is_friend && !is_group {
+                    continue;
+                }
                 if excluded.contains(&c.id) {
-                    if c.kind == 1 || !c.id.ends_with("@chatroom") {
+                    if is_friend {
                         excl_cnt += 1;
                     }
                 } else {
@@ -285,19 +349,19 @@ fn clamp_utf16(s: &str, max_units: usize) -> String {
     s[..end_idx].to_string()
 }
 
-fn clamp_display_name(s: &str) -> String {
+pub(crate) fn clamp_display_name(s: &str) -> String {
     clamp_utf16(s, 1024)
 }
 
-fn clamp_id(s: &str) -> String {
+pub(crate) fn clamp_id(s: &str) -> String {
     clamp_utf16(s, 256)
 }
 
-fn clamp_chars(s: &str, max: usize) -> String {
+pub(crate) fn clamp_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-fn valid_report_dt(off: FixedOffset, ts_ms: i64) -> Option<chrono::DateTime<FixedOffset>> {
+pub(crate) fn valid_report_dt(off: FixedOffset, ts_ms: i64) -> Option<chrono::DateTime<FixedOffset>> {
     let dt = off.timestamp_millis_opt(ts_ms).single()?;
     if (1970..=9999).contains(&dt.year()) {
         Some(dt)
@@ -348,7 +412,7 @@ fn run_aggregate_job(
     );
     let read_mode = match scope {
         1 => MessageReadMode::PrivateAggregate,
-        3 => MessageReadMode::AnnualAggregate,
+        13 => MessageReadMode::AnnualAggregate,
         _ => MessageReadMode::Full,
     };
 
@@ -364,13 +428,14 @@ fn run_aggregate_job(
             .read_conversation_messages_with_mode(
                 &t.id,
                 &acc.subject_id,
-                from_unix_ms,
-                to_unix_ms,
+                if scope == 13 { None } else { from_unix_ms },
+                if scope == 13 { None } else { to_unix_ms },
                 read_mode,
             )
             .map(|msgs| {
-                // Note read_conversation_messages uses inclusive before_ms; wire contracts treat [from, to) carefully when needed
-                if let Some(to) = to_unix_ms {
+                if scope == 13 {
+                    msgs
+                } else if let Some(to) = to_unix_ms {
                     msgs.into_iter()
                         .filter(|m| m.sent_at_unix_ms < to)
                         .collect()
@@ -456,6 +521,142 @@ fn run_aggregate_job(
             &acc.subject_id,
             &acc.display_name,
         ),
+        7 => {
+            let mut sender_names: HashMap<String, String> = HashMap::new();
+            let contacts = read_contacts_all(
+                layout,
+                acc.database_key_hex.as_deref(),
+                &acc.per_db_keys,
+                Some(snap),
+            )
+            .unwrap_or_default();
+            for c in contacts {
+                let candidate = if !c.remark.trim().is_empty() {
+                    c.remark.trim()
+                } else if !c.nickname.trim().is_empty() {
+                    c.nickname.trim()
+                } else if !c.alias.trim().is_empty() {
+                    c.alias.trim()
+                } else {
+                    c.display_name.trim()
+                };
+                if !candidate.is_empty() && candidate != c.username {
+                    sender_names.insert(c.username, candidate.to_string());
+                }
+            }
+            let room_names = read_chatroom_member_names(
+                layout,
+                acc.database_key_hex.as_deref(),
+                &acc.per_db_keys,
+                Some(snap),
+                single_conv_id,
+            );
+            for (uid, nick) in room_names {
+                let t = nick.trim();
+                if !t.is_empty() && t != uid {
+                    sender_names.insert(uid, t.to_string());
+                }
+            }
+            serialize_group_annual_report(
+                single_conv_id,
+                &per_conv,
+                from_unix_ms,
+                to_unix_ms,
+                utc_offset,
+                &acc.subject_id,
+                &acc.display_name,
+                &sender_names,
+            )
+        }
+        8 => serialize_groups_annual_report(
+            &per_conv,
+            from_unix_ms,
+            to_unix_ms,
+            utc_offset,
+            &acc.subject_id,
+            &acc.display_name,
+        ),
+        9 => serialize_moments_report(
+            acc,
+            layout,
+            snap,
+            from_unix_ms,
+            to_unix_ms,
+            utc_offset,
+        ),
+        10 => serialize_media_report(
+            acc,
+            layout,
+            snap,
+            &per_conv,
+            excluded_count,
+            from_unix_ms,
+            to_unix_ms,
+            utc_offset,
+        ),
+        11 => serialize_ledger_report(
+            &per_conv,
+            excluded_count,
+            from_unix_ms,
+            to_unix_ms,
+            utc_offset,
+        ),
+        12 => serialize_worklife_report(
+            acc,
+            layout,
+            snap,
+            &per_conv,
+            excluded_count,
+            from_unix_ms,
+            to_unix_ms,
+            utc_offset,
+        ),
+        13 => serialize_chronicle_report(&per_conv, excluded_count, utc_offset),
+        14 => {
+            let self_ids = collect_self_ids(
+                layout,
+                acc.database_key_hex.as_deref(),
+                &acc.per_db_keys,
+                Some(snap),
+                &acc.subject_id,
+            );
+            serialize_shares_report(
+                &per_conv,
+                &self_ids,
+                excluded_count,
+                from_unix_ms,
+                to_unix_ms,
+                utc_offset,
+            )
+        }
+        15 => {
+            let mut first_ever_map = HashMap::new();
+            for t in targets {
+                if let Ok(all_msgs) = shard_pool.read_conversation_messages_with_mode(
+                    &t.id,
+                    &acc.subject_id,
+                    None,
+                    None,
+                    MessageReadMode::AnnualAggregate,
+                ) {
+                    if let Some(first_ms) = all_msgs
+                        .iter()
+                        .filter(|m| !m.is_system && m.sent_at_unix_ms > 0)
+                        .map(|m| m.sent_at_unix_ms)
+                        .min()
+                    {
+                        first_ever_map.insert(t.id.clone(), first_ms);
+                    }
+                }
+            }
+            serialize_circle_report(
+                &per_conv,
+                &first_ever_map,
+                from_unix_ms,
+                to_unix_ms,
+                utc_offset,
+            )
+        }
         _ => Err("ANALYSIS_OPTIONS_INVALID"),
     };
 
@@ -479,7 +680,7 @@ fn run_aggregate_job(
     }
 }
 
-fn fixed_offset(minutes: i32) -> FixedOffset {
+pub(crate) fn fixed_offset(minutes: i32) -> FixedOffset {
     FixedOffset::east_opt(minutes * 60).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap())
 }
 
@@ -490,7 +691,7 @@ fn local_jan1_ms(year: i32, offset_mins: i32) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-fn detect_exact_year(
+pub(crate) fn detect_exact_year(
     from_unix_ms: Option<i64>,
     to_unix_ms: Option<i64>,
     offset_mins: i32,
@@ -507,7 +708,7 @@ fn detect_exact_year(
     }
 }
 
-fn longest_consecutive_streak(dates: &BTreeSet<NaiveDate>) -> Option<(usize, String, String)> {
+pub(crate) fn longest_consecutive_streak(dates: &BTreeSet<NaiveDate>) -> Option<(usize, String, String)> {
     if dates.is_empty() {
         return None;
     }
@@ -800,15 +1001,15 @@ fn serialize_private_or_group_report(
 }
 
 #[derive(Default)]
-struct ReplyAcc {
-    count: u64,
+pub(crate) struct ReplyAcc {
+    pub(crate) count: u64,
     sum_ms: i128,
-    fastest_ms: i64,
-    slowest_ms: i64,
+    pub(crate) fastest_ms: i64,
+    pub(crate) slowest_ms: i64,
 }
 
 impl ReplyAcc {
-    fn record(&mut self, delta: i64) {
+    pub(crate) fn record(&mut self, delta: i64) {
         if !(0..=MAX_REPLY_WINDOW_MS).contains(&delta) {
             return;
         }
@@ -823,7 +1024,7 @@ impl ReplyAcc {
         self.sum_ms += delta as i128;
     }
 
-    fn avg_f64(&self) -> f64 {
+    pub(crate) fn avg_f64(&self) -> f64 {
         if self.count == 0 {
             0.0
         } else {
@@ -831,7 +1032,7 @@ impl ReplyAcc {
         }
     }
 
-    fn avg_u64(&self) -> u64 {
+    pub(crate) fn avg_u64(&self) -> u64 {
         if self.count == 0 {
             0
         } else {
@@ -841,11 +1042,11 @@ impl ReplyAcc {
     }
 }
 
-fn is_night_hour(hour: u32) -> bool {
+pub(crate) fn is_night_hour(hour: u32) -> bool {
     hour >= 22 || hour < 5
 }
 
-fn extract_phrases(texts: &[&str], limit: usize) -> Vec<(String, u64)> {
+pub(crate) fn extract_phrases(texts: &[&str], limit: usize) -> Vec<(String, u64)> {
     let mut counts: HashMap<String, u64> = HashMap::new();
     for raw in texts {
         let trimmed = raw.trim();
@@ -863,7 +1064,7 @@ fn extract_phrases(texts: &[&str], limit: usize) -> Vec<(String, u64)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn serialize_annual_report(
+pub(crate) fn serialize_annual_report(
     acc: &StoredAccount,
     layout: &AccountDbLayout,
     snap: &std::path::Path,
@@ -911,6 +1112,33 @@ fn serialize_annual_report(
     let mut all_texts: Vec<String> = Vec::new();
     let mut per_friend_daily: Vec<(String, String, BTreeMap<NaiveDate, u64>)> = Vec::new();
 
+    let self_ids = collect_self_ids(
+        layout,
+        acc.database_key_hex.as_deref(),
+        &acc.per_db_keys,
+        Some(snap),
+        &acc.subject_id,
+    );
+    let mut media_images = 0u64;
+    let mut media_voices = 0u64;
+    let mut media_videos = 0u64;
+    let mut media_emojis = 0u64;
+    let mut media_calls = 0u64;
+    let mut media_voice_duration_ms = 0u64;
+    let mut emoji_md5_counts: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    let mut emoji_hints: HashMap<String, EmojiResolveHint> = HashMap::new();
+    let mut emoji_by_friend: HashMap<String, (String, u64)> = HashMap::new();
+
+    let mut shares_links = 0u64;
+    let mut shares_mini = 0u64;
+    let mut shares_locs = 0u64;
+    let mut shares_pats_sent = 0u64;
+    let mut shares_pats_recv = 0u64;
+    let mut shares_domains: HashMap<String, (String, u64)> = HashMap::new();
+    let mut shares_apps: HashMap<String, u64> = HashMap::new();
+    let mut shares_places: HashMap<String, u64> = HashMap::new();
+    let mut pat_by_friend: HashMap<String, (String, u64)> = HashMap::new();
+
     for (conv, res) in per_conv {
         let Ok(msgs) = res else {
             convs_failed += 1;
@@ -953,6 +1181,90 @@ fn serialize_annual_report(
             *cat_counts.entry(m.aggregate_category).or_insert(0) += 1;
             if m.export_kind == "text" && !m.text.is_empty() {
                 all_texts.push(m.text.clone());
+            }
+            match m.aggregate_category {
+                "image" => media_images += 1,
+                "voice" => {
+                    media_voices += 1;
+                    media_voice_duration_ms =
+                        media_voice_duration_ms.saturating_add(m.voice_duration_ms.unwrap_or(0));
+                }
+                "video" => media_videos += 1,
+                "emoji" => {
+                    media_emojis += 1;
+                    let ee = emoji_by_friend
+                        .entry(conv.id.clone())
+                        .or_insert_with(|| (conv.display_name.clone(), 0));
+                    ee.1 += 1;
+                    if let Some(md5) = m.media_md5s.first() {
+                        let key = md5.to_ascii_lowercase();
+                        let mc = emoji_md5_counts.entry(key.clone()).or_insert((0, 0, 0));
+                        mc.0 += 1;
+                        if m.direction == 2 {
+                            mc.1 += 1;
+                        } else {
+                            mc.2 += 1;
+                        }
+                        let hint = emoji_hints.entry(key).or_default();
+                        for alt in m.media_md5s.iter().skip(1) {
+                            hint.push_alt_md5(alt);
+                        }
+                        hint.push_conv_md5(md5_hex(&conv.id));
+                        if hint.needs_xml_meta() {
+                            hint.merge_xml_meta(&extract_emoji_xml_meta(&m.raw_content));
+                        }
+                    }
+                }
+                "call" => media_calls += 1,
+                "link" => {
+                    shares_links += 1;
+                    if let Some(url) = extract_xml_text(&m.raw_content, "url") {
+                        if let Some(domain) = extract_domain(&url) {
+                            let platform = classify_platform(&domain).to_string();
+                            let de = shares_domains
+                                .entry(domain)
+                                .or_insert_with(|| (platform, 0));
+                            de.1 += 1;
+                        }
+                    }
+                }
+                "mini_program" => {
+                    shares_mini += 1;
+                    let app_name = extract_xml_text(&m.raw_content, "sourcedisplayname")
+                        .or_else(|| extract_xml_text(&m.raw_content, "title"))
+                        .unwrap_or_default();
+                    let t = app_name.trim();
+                    if !t.is_empty() {
+                        *shares_apps.entry(clamp_chars(t, 100)).or_insert(0) += 1;
+                    }
+                }
+                "location" => {
+                    shares_locs += 1;
+                    let label = extract_xml_attr(&m.raw_content, "location", "poiname")
+                        .or_else(|| extract_xml_attr(&m.raw_content, "location", "label"))
+                        .or_else(|| extract_xml_attr(&m.raw_content, "location", "city"))
+                        .unwrap_or_default();
+                    let t = label.trim();
+                    if !t.is_empty() {
+                        *shares_places.entry(clamp_chars(t, 140)).or_insert(0) += 1;
+                    }
+                }
+                "pat" => {
+                    for pat_is_mine in
+                        extract_pat_events(&m.raw_content, &m.text, m.direction, &self_ids)
+                    {
+                        if pat_is_mine {
+                            shares_pats_sent += 1;
+                        } else {
+                            shares_pats_recv += 1;
+                        }
+                        let pe = pat_by_friend
+                            .entry(conv.id.clone())
+                            .or_insert_with(|| (conv.display_name.clone(), 0));
+                        pe.1 += 1;
+                    }
+                }
+                _ => {}
             }
 
             if m.sent_at_unix_ms > 0 {
@@ -1311,6 +1623,110 @@ fn serialize_annual_report(
         })
     });
 
+    let distinct_emojis = emoji_md5_counts.len() as u64;
+    let mut top_emo_vec: Vec<(String, u64, u64, u64)> = emoji_md5_counts
+        .into_iter()
+        .map(|(k, (t, s, r))| (k, t, s, r))
+        .collect();
+    top_emo_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_emo_vec.truncate(4);
+    let mut emo_resolver = if top_emo_vec.is_empty() {
+        None
+    } else {
+        Some(EmoticonPreviewResolver::new(acc, layout, Some(snap)))
+    };
+    let top_emojis_summary: Vec<serde_json::Value> = top_emo_vec
+        .into_iter()
+        .map(|(md5, count, sent, received)| {
+            let preview = emo_resolver
+                .as_mut()
+                .and_then(|r| r.load_preview_data_uri_with_hint(&md5, emoji_hints.get(&md5)));
+            serde_json::json!({
+                "md5": clamp_chars(&md5, 64),
+                "count": count,
+                "sent": sent,
+                "received": received,
+                "preview_data_uri": preview,
+            })
+        })
+        .collect();
+    let top_emoji_friend = emoji_by_friend
+        .into_iter()
+        .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(cid, (name, count))| {
+            serde_json::json!({
+                "conversation_id": clamp_id(&cid),
+                "display_name": name,
+                "count": count,
+            })
+        });
+    let total_media = media_images + media_voices + media_videos + media_emojis + media_calls;
+    let media_summary = serde_json::json!({
+        "total_media": total_media,
+        "images": media_images,
+        "voices": media_voices,
+        "videos": media_videos,
+        "emojis": media_emojis,
+        "calls": media_calls,
+        "voice_duration_ms": media_voice_duration_ms,
+        "distinct_emojis": distinct_emojis,
+        "top_emojis": top_emojis_summary,
+        "top_emoji_friend": top_emoji_friend,
+    });
+
+    let mut dom_rows: Vec<(String, String, u64)> = shares_domains
+        .into_iter()
+        .map(|(d, (p, c))| (p, d, c))
+        .collect();
+    dom_rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    dom_rows.truncate(4);
+    let top_platforms_summary: Vec<serde_json::Value> = dom_rows
+        .into_iter()
+        .map(|(platform, domain, count)| {
+            serde_json::json!({ "platform": platform, "domain": domain, "count": count })
+        })
+        .collect();
+    let mut app_rows: Vec<(String, u64)> = shares_apps.into_iter().collect();
+    app_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    app_rows.truncate(3);
+    let top_apps_summary: Vec<serde_json::Value> = app_rows
+        .into_iter()
+        .map(|(name, count)| serde_json::json!({ "name": name, "count": count }))
+        .collect();
+    let distinct_places = shares_places.len() as u64;
+    let mut place_rows: Vec<(String, u64)> = shares_places.into_iter().collect();
+    place_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    place_rows.truncate(3);
+    let top_places_summary: Vec<serde_json::Value> = place_rows
+        .into_iter()
+        .map(|(label, count)| serde_json::json!({ "label": label, "count": count }))
+        .collect();
+    let top_pat_friend = pat_by_friend
+        .into_iter()
+        .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(cid, (name, count))| {
+            serde_json::json!({
+                "conversation_id": clamp_id(&cid),
+                "display_name": name,
+                "count": count,
+            })
+        });
+    let shares_pats_total = shares_pats_sent + shares_pats_recv;
+    let shares_summary = serde_json::json!({
+        "total_shares": shares_links + shares_mini + shares_locs + shares_pats_total,
+        "links_count": shares_links,
+        "mini_programs_count": shares_mini,
+        "locations_count": shares_locs,
+        "pats_count": shares_pats_total,
+        "pats_sent": shares_pats_sent,
+        "pats_received": shares_pats_recv,
+        "distinct_places": distinct_places,
+        "top_platforms": top_platforms_summary,
+        "top_apps": top_apps_summary,
+        "top_places": top_places_summary,
+        "top_pat_friend": top_pat_friend,
+    });
+
     let overview_cats: Vec<serde_json::Value> = AGGREGATE_CATEGORY_IDS
         .iter()
         .map(|&cat| serde_json::json!({ "category": cat, "messages": cat_counts.get(cat).copied().unwrap_or(0) }))
@@ -1365,6 +1781,8 @@ fn serialize_annual_report(
         "fading_friend": fading_friend,
         "phrases": phrases,
         "moments": moments,
+        "media_summary": media_summary,
+        "shares_summary": shares_summary,
     });
 
     serde_json::to_vec(&report).map_err(|_| "ANALYSIS_REPORT_INVALID")
@@ -1382,7 +1800,7 @@ fn reply_acc_to_annual_json(acc: &ReplyAcc) -> serde_json::Value {
     }
 }
 
-fn find_heatmap_peak(grid: &[[u64; 24]; 7]) -> Option<serde_json::Value> {
+pub(crate) fn find_heatmap_peak(grid: &[[u64; 24]; 7]) -> Option<serde_json::Value> {
     let mut best: Option<(usize, usize, u64)> = None;
     for (wd, row) in grid.iter().enumerate() {
         for (h, &val) in row.iter().enumerate() {
@@ -1786,16 +2204,16 @@ fn reply_acc_to_dual_json(acc: &ReplyAcc) -> serde_json::Value {
     }
 }
 
-struct CollectedMention {
-    conversation_id: String,
-    message_id: String,
-    server_id: Option<String>,
-    sent_at_unix_ms: i64,
-    sender_id: String,
-    is_all: bool,
+pub(crate) struct CollectedMention {
+    pub(crate) conversation_id: String,
+    pub(crate) message_id: String,
+    pub(crate) server_id: Option<String>,
+    pub(crate) sent_at_unix_ms: i64,
+    pub(crate) sender_id: String,
+    pub(crate) is_all: bool,
 }
 
-fn collect_group_mentions(
+pub(crate) fn collect_group_mentions(
     conv_id: &str,
     msgs: &[ParsedMessage],
     my_subject_id: &str,

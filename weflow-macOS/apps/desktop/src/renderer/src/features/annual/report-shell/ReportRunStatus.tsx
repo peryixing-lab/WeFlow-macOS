@@ -1,7 +1,7 @@
 import { ErrorLogExport } from '../../../components/ErrorLogExport'
 import type { ReactNode } from 'react'
 import type { AggregateProgress } from '../../analytics/aggregate-run'
-import type { ReportRun } from '../hooks/use-report-run'
+import type { ReportRun, ReportRunScope } from '../hooks/use-report-run'
 
 import { EmptyState } from '../../../components/ui/empty-state'
 import { detailFailureCode } from '../../../detail-workflow'
@@ -22,7 +22,7 @@ export function ReportUpgradeState() {
  * result stays below a cancel or failure notice.
  */
 export function ReportRunStatus({ run, title, progressCopy }: {
-  run: ReportRun<'annual' | 'dual'>
+  run: ReportRun<ReportRunScope>
   /** The report being generated, e.g. "2025 年度报告". */
  title: string
   progressCopy?(progress: AggregateProgress | undefined): string

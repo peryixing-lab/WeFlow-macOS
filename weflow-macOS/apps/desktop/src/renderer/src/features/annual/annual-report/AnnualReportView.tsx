@@ -9,11 +9,12 @@ import { usePerson } from '../hooks/use-person'
 import { useReportRun } from '../hooks/use-report-run'
 import { annualFolderName, annualTitle, parsePeriod, periodSelectOptions, periodValue, type ReportPeriod, type YearCounts } from '../report-period'
 import { reportFailureMessage } from '../report-shell/run-copy'
+import { formatDuration } from '../report-shell/report-format'
 import { publicDiagnosticCode } from '../../../diagnostics'
 import { reportPartialFailure } from './annual-chapters'
 import './annual-window.css'
 
-const TOTAL_SCENES = 11
+const TOTAL_SCENES = 13
 
 const SCENE_NAMES = [
   'THE_ARCHIVE',
@@ -26,6 +27,8 @@ const SCENE_NAMES = [
   'THE_SPARK',
   'FADING_SIGNALS',
   'LEXICON',
+  'MEDIA_ECHOES',
+  'SHARED_TRACES',
   'EXTRACTION'
 ] as const
 
@@ -184,8 +187,8 @@ function WaveformCompanionNode({ accountId, item, index, total }: {
   )
 }
 
-/** 年度报告：1:1 对齐 weflow-x 的 11 幕黑金沉浸式交互。 */
-export function AnnualReportView({ accountId, accountEpoch, period, years, counts, onPeriodChange, onClose }: {
+/** 年度报告：黑金沉浸式交互，含表情包与多媒体、分享与兴趣足迹摘要页。 */
+export function AnnualReportView({ accountId, accountEpoch, period, years, counts, onPeriodChange, onClose, onOpenExtra }: {
   accountId: string
   accountEpoch: number
   period: ReportPeriod
@@ -193,6 +196,7 @@ export function AnnualReportView({ accountId, accountEpoch, period, years, count
   counts: YearCounts
   onPeriodChange(period: ReportPeriod): void
   onClose(): void
+  onOpenExtra?: (target: 'media' | 'shares') => void
 }) {
   const run = useReportRun({ accountId, accountEpoch, scope: 'annual', period })
   const report = run.phase === 'running' ? null : run.report
@@ -219,6 +223,8 @@ export function AnnualReportView({ accountId, accountEpoch, period, years, count
   const streakPerson = usePerson(accountId, report?.streak?.conversationId, report?.streak?.displayName ?? '')
   const busiestTopPerson = usePerson(accountId, report?.busiestDay?.topFriend?.conversationId, report?.busiestDay?.topFriend?.displayName ?? '')
   const fadingPerson = usePerson(accountId, report?.fadingFriend?.conversationId, report?.fadingFriend?.displayName ?? '')
+  const topEmojiPerson = usePerson(accountId, report?.mediaSummary?.topEmojiFriend?.conversationId, report?.mediaSummary?.topEmojiFriend?.displayName ?? '')
+  const topPatPerson = usePerson(accountId, report?.sharesSummary?.topPatFriend?.conversationId, report?.sharesSummary?.topPatFriend?.displayName ?? '')
 
   useLayoutEffect(() => {
     const el = dialogRef.current
@@ -691,6 +697,22 @@ export function AnnualReportView({ accountId, accountEpoch, period, years, count
         ? Math.max(1, Math.round(report.response.mine.fastestMs / 1000))
         : null
 
+    const catCount = (id: string) => report.overview.categories.find(c => c.category === id)?.messages ?? 0
+    const mediaSum = report.mediaSummary ?? null
+    const mediaImages = mediaSum ? mediaSum.images : catCount('image')
+    const mediaVoices = mediaSum ? mediaSum.voices : catCount('voice')
+    const mediaVideos = mediaSum ? mediaSum.videos : catCount('video')
+    const mediaEmojis = mediaSum ? mediaSum.emojis : catCount('emoji')
+    const mediaCalls = mediaSum ? mediaSum.calls : catCount('call')
+    const mediaTotal = mediaSum ? mediaSum.totalMedia : mediaImages + mediaVoices + mediaVideos + mediaEmojis + mediaCalls
+
+    const sharesSum = report.sharesSummary ?? null
+    const sharesLinks = sharesSum ? sharesSum.linksCount : catCount('link')
+    const sharesMini = sharesSum ? sharesSum.miniProgramsCount : catCount('mini_program')
+    const sharesLocs = sharesSum ? sharesSum.locationsCount : catCount('location')
+    const sharesPats = sharesSum ? sharesSum.patsCount : catCount('pat')
+    const sharesTotal = sharesSum ? sharesSum.totalShares : sharesLinks + sharesMini + sharesLocs + sharesPats
+
     body = (
       <div className="annual-report-window" data-scene={currentScene} style={s3LineVars} ref={containerRef}>
         {renderTopControls(true)}
@@ -1095,8 +1117,185 @@ export function AnnualReportView({ accountId, accountEpoch, period, years, count
           )}
         </div>
 
-        {/* S10: EXTRACTION */}
-        <div className={getSceneClass(10)} id="scene-10" style={{ color: COLOR.paperInk }}>
+        {/* S10: MEDIA ECHOES */}
+        <div className={getSceneClass(10)} id="scene-10">
+          <div className="reveal-wrap en-tag">
+            <div className="reveal-inner serif scene0-cn-tag">表情包与多媒体</div>
+          </div>
+          <div className="s-summary-shell">
+            <div className="reveal-wrap">
+              <div className="reveal-inner s-summary-hero delay-1">
+                <span className="num-display s-summary-big">
+                  <DecodeText value={mediaTotal.toLocaleString()} active={currentScene === 10} />
+                </span>
+                <span className="serif s-summary-unit">条多媒体消息</span>
+              </div>
+            </div>
+            <div className="reveal-wrap" style={{ width: '100%' }}>
+              <div className="reveal-inner s-summary-kpis delay-2">
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">图片</span>
+                  <strong className="num-display s-summary-kpi-val">{mediaImages.toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">张</span>
+                </div>
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">表情包</span>
+                  <strong className="num-display s-summary-kpi-val">{mediaEmojis.toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">{mediaSum && mediaSum.distinctEmojis > 0 ? `${mediaSum.distinctEmojis} 种` : '个'}</span>
+                </div>
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">语音</span>
+                  <strong className="num-display s-summary-kpi-val">{mediaVoices.toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">{mediaSum && mediaSum.voiceDurationMs > 0 ? formatDuration(mediaSum.voiceDurationMs) : '条'}</span>
+                </div>
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">视频与通话</span>
+                  <strong className="num-display s-summary-kpi-val">{(mediaVideos + mediaCalls).toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">{mediaVideos} 段 · {mediaCalls} 次</span>
+                </div>
+              </div>
+            </div>
+            {mediaSum && mediaSum.topEmojis.length > 0 && (
+              <div className="reveal-wrap">
+                <div className="reveal-inner s-emoji-strip delay-3">
+                  {mediaSum.topEmojis.slice(0, 4).map((emo, idx) => (
+                    <div key={emo.md5} className="s-emoji-tile">
+                      <div className="s-emoji-frame">
+                        {emo.previewDataUri
+                          ? <img src={emo.previewDataUri} alt={`常用表情第 ${idx + 1} 名`} />
+                          : <span className="s-emoji-ph">#{idx + 1}</span>}
+                      </div>
+                      <span className="num-display s-emoji-count">×{emo.count}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="reveal-wrap">
+              <div className="reveal-inner serif s-summary-note delay-4">
+                {mediaSum?.topEmojiFriend
+                  ? <>这一年最爱和你斗图的是 <strong style={{ color: COLOR.accentGold }}>{topEmojiPerson.name}</strong>，共收发 {mediaSum.topEmojiFriend.count.toLocaleString()} 个表情。</>
+                  : mediaSum
+                    ? '除了文字之外，这些声音和画面也悄悄留住了你们的语气。'
+                    : '点击右上角「重新生成」即可补充语音时长与本命表情包预览。'}
+              </div>
+            </div>
+            {onOpenExtra && (
+              <div className="reveal-wrap">
+                <button type="button" className="summary-detail-btn reveal-inner delay-5" onClick={() => onOpenExtra('media')}>
+                  查看完整报告 →
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* S11: SHARED TRACES */}
+        <div className={getSceneClass(11)} id="scene-11">
+          <div className="reveal-wrap en-tag">
+            <div className="reveal-inner serif scene0-cn-tag">分享与兴趣足迹</div>
+          </div>
+          <div className="s-summary-shell">
+            <div className="reveal-wrap">
+              <div className="reveal-inner s-summary-hero delay-1">
+                <span className="num-display s-summary-big">
+                  <DecodeText value={sharesTotal.toLocaleString()} active={currentScene === 11} />
+                </span>
+                <span className="serif s-summary-unit">次分享与互动</span>
+              </div>
+            </div>
+            <div className="reveal-wrap" style={{ width: '100%' }}>
+              <div className="reveal-inner s-summary-kpis delay-2">
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">网页链接</span>
+                  <strong className="num-display s-summary-kpi-val">{sharesLinks.toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">条</span>
+                </div>
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">小程序</span>
+                  <strong className="num-display s-summary-kpi-val">{sharesMini.toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">次</span>
+                </div>
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">位置打卡</span>
+                  <strong className="num-display s-summary-kpi-val">{sharesLocs.toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">{sharesSum && sharesSum.distinctPlaces > 0 ? `${sharesSum.distinctPlaces} 处地点` : '次'}</span>
+                </div>
+                <div className="s-summary-kpi">
+                  <span className="serif s-summary-kpi-label">拍一拍</span>
+                  <strong className="num-display s-summary-kpi-val">{sharesPats.toLocaleString()}</strong>
+                  <span className="s-summary-kpi-sub">次</span>
+                </div>
+              </div>
+            </div>
+            <div className="reveal-wrap" style={{ width: '100%' }}>
+              <div className="reveal-inner s-summary-cards delay-3">
+                <div className="s-summary-card">
+                  <div className="serif s-summary-card-kicker">常逛平台</div>
+                  <div className="s-summary-card-body">
+                    {sharesSum && sharesSum.topPlatforms.length > 0
+                      ? sharesSum.topPlatforms.slice(0, 3).map(p => (
+                        <div key={p.domain} className="s-summary-card-line">
+                          <span>{p.platform}</span>
+                          <small className="num-display">{p.count.toLocaleString()} 次</small>
+                        </div>
+                      ))
+                      : <span className="s-summary-card-empty">{sharesSum ? '暂无平台记录' : '重新生成后展示'}</span>}
+                  </div>
+                </div>
+                <div className="s-summary-card">
+                  <div className="serif s-summary-card-kicker">小程序与地标</div>
+                  <div className="s-summary-card-body">
+                    {sharesSum && (sharesSum.topApps.length > 0 || sharesSum.topPlaces.length > 0) ? (
+                      <>
+                        {sharesSum.topApps[0] && (
+                          <div className="s-summary-card-line">
+                            <span>{sharesSum.topApps[0].name}</span>
+                            <small className="num-display">{sharesSum.topApps[0].count.toLocaleString()} 次</small>
+                          </div>
+                        )}
+                        {sharesSum.topPlaces[0] && (
+                          <div className="s-summary-card-line">
+                            <span>{sharesSum.topPlaces[0].label}</span>
+                            <small className="num-display">{sharesSum.distinctPlaces > 0 ? `共 ${sharesSum.distinctPlaces} 处地点` : `${sharesSum.topPlaces[0].count} 次`}</small>
+                          </div>
+                        )}
+                      </>
+                    ) : <span className="s-summary-card-empty">{sharesSum ? '暂无记录' : '重新生成后展示'}</span>}
+                  </div>
+                </div>
+                <div className="s-summary-card">
+                  <div className="serif s-summary-card-kicker">拍一拍互动</div>
+                  <div className="s-summary-card-body">
+                    {sharesSum && sharesSum.patsCount > 0 ? (
+                      <>
+                        <div className="s-summary-card-line">
+                          <span>我拍 {sharesSum.patsSent.toLocaleString()} · 被拍 {sharesSum.patsReceived.toLocaleString()}</span>
+                        </div>
+                        {sharesSum.topPatFriend && (
+                          <div className="s-summary-card-line">
+                            <span style={{ color: COLOR.accentGold }}>{topPatPerson.name}</span>
+                            <small className="num-display">{sharesSum.topPatFriend.count.toLocaleString()} 次</small>
+                          </div>
+                        )}
+                      </>
+                    ) : <span className="s-summary-card-empty">{sharesSum ? '暂无拍一拍记录' : '重新生成后展示'}</span>}
+                  </div>
+                </div>
+              </div>
+            </div>
+            {onOpenExtra && (
+              <div className="reveal-wrap">
+                <button type="button" className="summary-detail-btn reveal-inner delay-4" onClick={() => onOpenExtra('shares')}>
+                  查看完整报告 →
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* S12: EXTRACTION */}
+        <div className={getSceneClass(12)} id="scene-12" style={{ color: COLOR.paperInk }}>
           <div className="reveal-wrap en-tag" style={{ zIndex: 20 }}>
             <div className="reveal-inner serif scene0-cn-tag" style={{ color: COLOR.paperMuted }}>旅程的终点</div>
           </div>

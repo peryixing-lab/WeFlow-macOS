@@ -23,6 +23,7 @@
   <a href="https://github.com/peryixing-lab/WeFlow-macOS/releases/latest"><strong>Download for macOS</strong></a> ·
   <a href="#what-this-tool-can-do">Core Features</a> ·
   <a href="#installation--usage-3-steps-including-disabling--re-enabling-sip">Install &amp; Usage</a> ·
+  <a href="#how-moments-data-is-obtained">Moments Data</a> ·
   <a href="#standalone-cli-mode-optional">CLI Mode</a> ·
   <a href="#building-from-source--local-development-macos-apple-silicon">Build from Source</a> ·
   <a href="#project-structure">Project Structure</a> ·
@@ -47,18 +48,22 @@ Backing up and analyzing modern WeChat chat logs offline on macOS typically runs
 
 - **One-Click Database & Image Key Extraction**: Automatically adapts to WeChat 4.0 (Mach VM memory scanning) and WeChat 4.1 / 4.2+ (auto-restarts WeChat and hooks `CommonCrypto` via `lldb` to capture the master password and derive keys for every encrypted database), plus auto-derivation or manual setup for `.dat` image XOR/AES keys.
 - **Multi-Format Chat & Media Export**: Batch-exports chats in `txt`, `csv`, `json`, `html`, `markdown`, `xlsx`, and more, while decrypting and organizing images, voice clips, videos, files, and stickers.
-- **Annual & Two-Person Reports**: Quickly computes private/group chat stats, top contacts across the year, interaction timelines, and dedicated two-person interaction reports.
+- **Multi-Dimensional Annual & Two-Person Reports**: Includes the main Annual Report (with dedicated Media & Sticker Summary and Shares & Footprint Summary pages) and Dual Report, plus 9 new standalone reports: Single-Group Annual, All-Groups Annual, Moments Annual, Media & Stickers, Red Packets & Transfers Ledger, Work-Life Balance, Multi-Year Chronicle, Shares & Footprint, and Circle Comparison.
 - **Standalone CLI Engine**: Beyond the desktop app, the built-in Rust engine can run independently in your terminal for key extraction, batch SQLCipher 4 database decryption, and chat exports.
 
-## Upgrading to 1.7.0
+## Upgrading to 1.8.0
 
-Quit the old app and replace it with the new build from this fork. Keep the existing data directory. To verify a downloaded archive, place its matching checksum beside it and run the following command in that folder.
+This release updates the macOS Apple Silicon build only. Quit the old app and replace it with the new build from this fork while keeping your existing data directory. To verify a downloaded archive, place its matching checksum beside it and run the following command in that folder (use `.zip.sha256` for ZIP downloads).
 
 ```bash
-shasum -a 256 -c WeFlow-Lite-1.7.0-arm64.dmg.sha256
+shasum -a 256 -c WeFlow-Lite-1.8.0-arm64.dmg.sha256
 ```
 
-For ZIP downloads, use the matching `.zip.sha256` file. The local Rust engine checks the session database before migrating a saved account. If verification fails, restore access to the original directory and refresh the account list. Replacing the file at the same path suspends use of the saved connection. Explicitly verifying a replacement starts a separate snapshot directory, pauses scheduled exports, and requires new authorization for external apps.
+- **9 New Annual Reports** (Single-Group, All-Groups, Moments, Media & Stickers, Ledger, Work-Life Balance, Chronicle, Shares & Footprint, and Circle Comparison), plus two summary pages integrated into the main Annual Report.
+- **Moments (`sns.db`) Multi-Table & Shard Support**: Resilient XML parsing, deduplication across shards/tables, and cached date-span guidance on the report cover.
+- **Pat Counting & Friend Filtering**: Accurate WeChat 4.x `pat` counting and direction detection; excludes `filehelper` and system/official accounts from friend reports.
+- **Received-Only Stickers & Group Nicknames/Avatars**: Expanded local emoticon scanning, `kNonStoreEmoticonTable`/`externmd5`/`aeskey` support, allowlisted Tencent CDN fallback; fixed exact contact lookup prefixes, `chat_room.ext_buffer` group nicknames, and local `head_image.db` avatars.
+- After upgrading, click **Regenerate** on previously cached reports to refresh the results.
 
 ## System Requirements
 
@@ -144,6 +149,18 @@ Once you confirm your messages, past years, and annual reports load properly, we
 
 ---
 
+## How Moments Data Is Obtained
+
+- **Source (100% Local & Read-Only)**: The Moments report reads WeChat for macOS's local `db_storage/sns/sns.db` and sibling shards/tables (`FeedsV20`, `CommentV20`, `SnsMessage_tmp3`, etc.). The Rust engine derives the decryption key automatically from the WCDB master passphrase already saved in your local vault (including uncheckpointed WAL pages). It is fully offline, read-only, never modifies the original database, and **does not require disabling SIP again**.
+- **Why only ~1 month appears by default**: WeChat for macOS only caches recently viewed Moments locally and does not automatically sync your entire historical timeline to disk.
+- **Steps to load longer history**:
+  1. Open WeChat for macOS and go to **Moments → click your avatar to open My Moments**;
+  2. Scroll down continuously until the years or earlier posts you want to analyze have finished loading into local cache (for more complete like/comment interactions, also open the Moments notifications list and scroll down);
+  3. Return to `WeFlow-Lite`, open **Moments Annual Report** (or **Annual Report**), and click **Regenerate** in the top-right corner (you can also switch the period to **All Time** to see the full cached date span).
+- **Troubleshooting**: If `sns.db` is reported as missing, open Moments once in WeChat for macOS and view a few posts to initialize the database, then click **Regenerate**. If posts appear without like/comment details, the local `sns.db` cache does not yet contain those interaction tables.
+
+---
+
 ## Standalone CLI Mode (Optional)
 
 After building locally or extracting `weflow-lite-runtime-release`, you can run the standalone CLI directly in Terminal without launching the desktop UI:
@@ -194,7 +211,7 @@ npm run dev
 npm run package
 ```
 
-Build artifacts are output to `apps/desktop/release-lite/` (including `WeFlow-Lite-1.7.0-arm64.dmg`, `WeFlow-Lite-1.7.0-arm64.zip`, and `mac-arm64/WeFlow-Lite.app`).
+Build artifacts are output to `apps/desktop/release-lite/` (including `WeFlow-Lite-1.8.0-arm64.dmg`, `WeFlow-Lite-1.8.0-arm64.zip`, and `mac-arm64/WeFlow-Lite.app`).
 
 Emoji graphics are optional local assets; see [Emoji Asset Notice](apps/desktop/src/renderer/public/wxemoji/NOTICE.md) for details.
 

@@ -203,3 +203,40 @@ test('dual shape faults are ANALYSIS_REPORT_INVALID', () => {
     { phrases: { ...base.phrases, peer_exclusive: undefined } }, { phrases: { ...base.phrases, mine_exclusive: [{ text: '好'.repeat(201), mine: 2, peer: 0 }] } }
   ]) assert.throws(() => aggregateResultFromWire(encode(dual(overrides))), /ANALYSIS_REPORT_INVALID/, JSON.stringify(overrides).slice(0, 120))
 })
+
+test('annual report decodes optional media_summary and shares_summary and rejects invalid shapes', () => {
+  const validMedia = {
+    total_media: 12, images: 5, voices: 2, videos: 1, emojis: 3, calls: 1, voice_duration_ms: 45_000, distinct_emojis: 2,
+    top_emojis: [
+      { md5: 'a'.repeat(32), count: 2, sent: 1, received: 1, preview_data_uri: 'data:image/png;base64,AA==' },
+      { md5: 'b'.repeat(32), count: 1, sent: 0, received: 1, preview_data_uri: null }
+    ],
+    top_emoji_friend: { ...friend, count: 3 }
+  }
+  const validShares = {
+    total_shares: 7, links_count: 3, mini_programs_count: 1, locations_count: 1, pats_count: 2, pats_sent: 1, pats_received: 1, distinct_places: 1,
+    top_platforms: [{ platform: '哔哩哔哩', domain: 'bilibili.com', count: 3 }],
+    top_apps: [{ name: '瑞幸咖啡', count: 1 }],
+    top_places: [{ label: '西湖', count: 1 }],
+    top_pat_friend: { ...friend, count: 2 }
+  }
+  const report = aggregateResultFromWire(encode(annual({ media_summary: validMedia, shares_summary: validShares }))).annualReport!
+  assert.equal(report.mediaSummary?.totalMedia, 12)
+  assert.equal(report.mediaSummary?.topEmojis[0].previewDataUri, 'data:image/png;base64,AA==')
+  assert.equal(report.mediaSummary?.topEmojiFriend?.conversationId, 'wxid_a')
+  assert.equal(report.sharesSummary?.totalShares, 7)
+  assert.equal(report.sharesSummary?.topPlatforms[0].platform, '哔哩哔哩')
+  assert.equal(report.sharesSummary?.topPatFriend?.count, 2)
+
+  // Absent summary fields stay omitted for backwards compatibility
+  const legacy = aggregateResultFromWire(encode(annual())).annualReport!
+  assert.equal(Object.hasOwn(legacy, 'mediaSummary'), false)
+  assert.equal(Object.hasOwn(legacy, 'sharesSummary'), false)
+
+  // Invalid shapes rejected
+  for (const overrides of [
+    { media_summary: { ...validMedia, top_emojis: [{ md5: 'x', count: 1, sent: 1, received: 0, preview_data_uri: 'data:text/html;base64,AA==' }] } },
+    { media_summary: { ...validMedia, top_emojis: Array.from({ length: 5 }, (_, i) => ({ md5: `m${i}`, count: 1, sent: 1, received: 0, preview_data_uri: null })) } },
+    { shares_summary: { ...validShares, top_platforms: Array.from({ length: 5 }, (_, i) => ({ platform: 'p', domain: `d${i}.com`, count: 1 })) } }
+  ]) assert.throws(() => aggregateResultFromWire(encode(annual(overrides))), /ANALYSIS_REPORT_INVALID/)
+})

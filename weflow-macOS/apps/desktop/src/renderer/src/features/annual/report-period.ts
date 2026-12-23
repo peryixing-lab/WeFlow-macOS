@@ -45,6 +45,45 @@ export function safeFolderPart(name: string): string {
 export const annualFolderName = (period: ReportPeriod) => period === 'all' ? '全部时间年度报告' : `${period}年度报告`
 export const dualFolderName = (name: string, period: ReportPeriod) => `与${safeFolderPart(name)}的${period === 'all' ? '全部时间' : period}双人报告`
 
+const folderPeriod = (period: ReportPeriod) => period === 'all' ? '全部时间' : String(period)
+const titlePeriod = (period: ReportPeriod) => period === 'all' ? '全部时间' : `${period} 年`
+
+export const groupAnnualTitle = (name: string, period: ReportPeriod) => `${name} · ${titlePeriod(period)}群聊年度报告`
+export const groupAnnualHeading = (name: string) => `${name} · 群聊报告`
+export const groupAnnualFolderName = (name: string, period: ReportPeriod) => `${safeFolderPart(name)}_${folderPeriod(period)}群聊年度报告`
+
+export const groupsAnnualTitle = (period: ReportPeriod) => `${titlePeriod(period)}全群聊年度报告`
+export const groupsAnnualHeading = () => '全群聊年度报告'
+export const groupsAnnualFolderName = (period: ReportPeriod) => `${folderPeriod(period)}全群聊年度报告`
+
+export const momentsTitle = (period: ReportPeriod) => `${titlePeriod(period)}朋友圈年度报告`
+export const momentsHeading = () => '朋友圈年度报告'
+export const momentsFolderName = (period: ReportPeriod) => `${folderPeriod(period)}朋友圈年度报告`
+
+export const mediaTitle = (period: ReportPeriod) => `${titlePeriod(period)}表情包与多媒体报告`
+export const mediaHeading = () => '表情包与多媒体'
+export const mediaFolderName = (period: ReportPeriod) => `${folderPeriod(period)}表情包与多媒体报告`
+
+export const ledgerTitle = (period: ReportPeriod) => `${titlePeriod(period)}人情账单`
+export const ledgerHeading = () => '人情账单'
+export const ledgerFolderName = (period: ReportPeriod) => `${folderPeriod(period)}人情账单`
+
+export const workLifeTitle = (period: ReportPeriod) => `${titlePeriod(period)}工作与生活边界`
+export const workLifeHeading = () => '工作与生活边界'
+export const workLifeFolderName = (period: ReportPeriod) => `${folderPeriod(period)}工作与生活边界报告`
+
+export const chronicleTitle = () => '跨年编年史'
+export const chronicleHeading = () => '跨年编年史'
+export const chronicleFolderName = () => '跨年编年史'
+
+export const sharesTitle = (period: ReportPeriod) => `${titlePeriod(period)}分享与兴趣足迹`
+export const sharesHeading = () => '分享与兴趣足迹'
+export const sharesFolderName = (period: ReportPeriod) => `${folderPeriod(period)}分享与兴趣足迹报告`
+
+export const circleTitle = (names: readonly string[], period: ReportPeriod) => `${names.length} 人小圈子 · ${titlePeriod(period)}`
+export const circleHeading = (count: number) => `${count} 人小圈子对比`
+export const circleFolderName = (count: number, period: ReportPeriod) => `${count}人小圈子_${folderPeriod(period)}对比报告`
+
 /**
  * Years that have at least one counted day, newest first (the daily list holds
  * non-zero days only). A day before 2011 is a malformed timestamp: it still

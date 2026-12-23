@@ -31,6 +31,15 @@ function answersScope(scope: AggregateScope | undefined, result: Omit<WeFlowLite
   if (scope === 'dual') return Boolean(result.dualReport)
   if (scope === 'mentions') return Boolean(result.mentionReport)
   if (scope === 'footprint') return Boolean(result.footprintReport)
+  if (scope === 'group_annual') return Boolean(result.groupAnnualReport)
+  if (scope === 'groups_annual') return Boolean(result.groupsAnnualReport)
+  if (scope === 'moments') return Boolean(result.momentsReport)
+  if (scope === 'media') return Boolean(result.mediaReport)
+  if (scope === 'ledger') return Boolean(result.ledgerReport)
+  if (scope === 'worklife') return Boolean(result.workLifeReport)
+  if (scope === 'chronicle') return Boolean(result.chronicleReport)
+  if (scope === 'shares') return Boolean(result.sharesReport)
+  if (scope === 'circle') return Boolean(result.circleReport)
   return result.report?.scope === scope
 }
 

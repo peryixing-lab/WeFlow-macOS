@@ -18,12 +18,19 @@ const freshRuns = new Set<string>()
 const runs = new Map<string, { controller: AbortController; queryKey: QueryKey }>()
 
 const KEY = 'aggregate-analysis'
-/** 群聊分析 and 双人报告 count one conversation; the other scopes span every eligible private chat. */
-const targetsOne = (scope: AggregateScope) => scope === 'group' || scope === 'dual'
-/** 私聊分析, 年度报告 and 我的足迹 leave out the user's 排除好友 list. */
-const usesExclusions = (scope: AggregateScope) => scope === 'private' || scope === 'annual' || scope === 'footprint'
-/** 年度报告 and 双人报告 are one-off results: another year's report never stands in for them. */
-const isReportScope = (scope: AggregateScope) => scope === 'annual' || scope === 'dual'
+/** 群聊分析, 双人报告 and 单群年度报告 count one conversation. */
+const targetsOne = (scope: AggregateScope) => scope === 'group' || scope === 'dual' || scope === 'group_annual'
+/** 小圈子对比 spans 2..=5 chosen conversations. */
+const targetsMany = (scope: AggregateScope) => scope === 'circle'
+/** Scopes that leave out the user's 排除好友 list. */
+const usesExclusions = (scope: AggregateScope) =>
+  scope === 'private' || scope === 'annual' || scope === 'footprint'
+  || scope === 'media' || scope === 'ledger' || scope === 'worklife' || scope === 'chronicle' || scope === 'shares'
+/** Annual report scopes are one-off results: another year's report never stands in for them. */
+const isReportScope = (scope: AggregateScope) =>
+  scope === 'annual' || scope === 'dual' || scope === 'group_annual' || scope === 'groups_annual'
+  || scope === 'moments' || scope === 'media' || scope === 'ledger' || scope === 'worklife'
+  || scope === 'chronicle' || scope === 'shares' || scope === 'circle'
 /** Same account session, scope and target: an earlier range's report may stay visible, dimmed. */
 const sameTarget = (a: QueryKey, b: QueryKey) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4]
 
@@ -52,11 +59,12 @@ function supersedeRuns(client: QueryClient, queryKey: QueryKey, runKey: string) 
  * and counts only when there is none; 重新分析 always counts afresh. Results
  * also stay cached in memory (reports for the whole app session).
  */
-export function useAggregateAnalysis<S extends AggregateScope>({ accountId, accountEpoch, scope, conversationId = '', range, excludedIds = [], enabled }: {
+export function useAggregateAnalysis<S extends AggregateScope>({ accountId, accountEpoch, scope, conversationId = '', conversationIds = [], range, excludedIds = [], enabled }: {
   accountId: string
   accountEpoch: number
   scope: S
   conversationId?: string
+  conversationIds?: readonly string[]
   range: AggregateRange
   excludedIds?: readonly string[]
   enabled: boolean
@@ -66,7 +74,8 @@ export function useAggregateAnalysis<S extends AggregateScope>({ accountId, acco
   const supported = typeof api?.start === 'function' && typeof api.watch === 'function' && typeof api.cancel === 'function'
   // A year sends its 1 January offset with matching bounds, so the owner sees exactly that year.
   const { utcOffsetMinutes, fromUnixMs, toUnixMs } = aggregateRequestWindow(range)
-  const target = targetsOne(scope) ? conversationId : ''
+  const manyIds = targetsMany(scope) ? conversationIds : []
+  const target = targetsOne(scope) ? conversationId : targetsMany(scope) ? manyIds.join(',') : ''
   const exclusions = usesExclusions(scope) ? excludedIds : []
   const exclusionPart = usesExclusions(scope) ? exclusionsKey(exclusions) : ''
   const oneOff = isReportScope(scope)
@@ -78,9 +87,10 @@ export function useAggregateAnalysis<S extends AggregateScope>({ accountId, acco
     queryFn: async () => {
       const bridge = window.weflowLite.analysis?.aggregate
       if (!bridge) throw new Error('AGGREGATE_ANALYSIS_UNSUPPORTED')
-      // 我的足迹's @我 spans every group and takes neither a target nor exclusions (Main rejects both).
       const request = (targetsOne(scope)
         ? { scope, conversationId: target, fromUnixMs, toUnixMs, utcOffsetMinutes }
+        : targetsMany(scope)
+        ? { scope, conversationIds: [...manyIds], fromUnixMs, toUnixMs, utcOffsetMinutes }
         : usesExclusions(scope) ? { scope, excludedConversationIds: [...exclusions], fromUnixMs, toUnixMs, utcOffsetMinutes }
         : { scope, fromUnixMs, toUnixMs, utcOffsetMinutes }) as WeFlowLiteAggregateRequest & { scope: S }
       const fresh = freshRuns.delete(runKey)
@@ -103,7 +113,7 @@ export function useAggregateAnalysis<S extends AggregateScope>({ accountId, acco
         }
       }
     },
-    enabled: enabled && supported && Boolean(accountId) && (!targetsOne(scope) || Boolean(target)),
+    enabled: enabled && supported && Boolean(accountId) && (!targetsOne(scope) || Boolean(target)) && (!targetsMany(scope) || manyIds.length >= 2),
     placeholderData: (previous, previousQuery) => !oneOff && previousQuery && sameTarget(previousQuery.queryKey, queryKey) ? previous : undefined,
     retry: false,
     // A failed or canceled run waits for 重新分析 instead of restarting on every remount.

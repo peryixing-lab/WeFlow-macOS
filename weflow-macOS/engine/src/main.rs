@@ -1,5 +1,6 @@
 mod accounts;
 mod aggregate;
+mod aggregate_reports;
 mod cli;
 mod export;
 mod integration;
@@ -951,6 +952,14 @@ mod tests {
             (4, "wxid_alice", "alpha-dual-v1"),
             (5, "", "alpha-mentions-v1"),
             (6, "", "alpha-footprint-v1"),
+            (7, "12345@chatroom", "alpha-group-annual-v1"),
+            (8, "", "alpha-groups-annual-v1"),
+            (9, "", "alpha-moments-v1"),
+            (10, "", "alpha-media-v1"),
+            (11, "", "alpha-ledger-v1"),
+            (12, "", "alpha-worklife-v1"),
+            (13, "", "alpha-chronicle-v1"),
+            (14, "", "alpha-shares-v1"),
         ] {
             let start = handle_start_aggregate_analysis(
                 &vault,
@@ -962,6 +971,7 @@ mod tests {
                     from_unix_ms: None,
                     to_unix_ms: None,
                     utc_offset_minutes: Some(480),
+                    target_conversation_ids: Vec::new(),
                 },
             )
             .unwrap();
@@ -981,6 +991,38 @@ mod tests {
                 serde_json::from_slice(&done.unwrap().report_json).unwrap();
             assert_eq!(report["algorithm_version"], expected_ver);
         }
+
+        // Scope 15: circle report E2E
+        let circle_start = handle_start_aggregate_analysis(
+            &vault,
+            StartAggregateAnalysisRequest {
+                account_id: acc_id.clone(),
+                scope: 15,
+                conversation_id: String::new(),
+                excluded_conversation_ids: Vec::new(),
+                from_unix_ms: None,
+                to_unix_ms: None,
+                utc_offset_minutes: Some(480),
+                target_conversation_ids: vec!["wxid_alice".to_string(), "wxid_bob".to_string()],
+            },
+        )
+        .unwrap();
+        let mut circle_done = None;
+        for _ in 0..80 {
+            let w = handle_watch_aggregate_analysis(WatchAggregateAnalysisRequest {
+                analysis_id: circle_start.analysis_id.clone(),
+            })
+            .unwrap();
+            if w.state == 2 {
+                circle_done = Some(w);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let circle_report: serde_json::Value =
+            serde_json::from_slice(&circle_done.unwrap().report_json).unwrap();
+        assert_eq!(circle_report["algorithm_version"], "alpha-circle-v1");
+        assert_eq!(circle_report["members"].as_array().unwrap().len(), 2);
 
         // Integration lifecycle
         let app_resp = handle_create_integration_application(
@@ -1389,5 +1431,981 @@ mod tests {
             .query_row("SELECT id FROM t LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(val, 1);
+    }
+
+    #[test]
+    fn test_sns_macos_xml_only_and_feedsv20_commentv20_and_auto_key_sync() {
+        let (_guard, root) = make_temp_dir("weflow-sns-schemas");
+
+        // Case 1: macOS WeChat 4.x SnsTimeLine(tid, user_name, content) with NO create_time/type columns
+        {
+            let acc_dir = root.join("acc1");
+            let db_storage = acc_dir.join("db_storage");
+            fs::create_dir_all(db_storage.join("session")).unwrap();
+            fs::create_dir_all(db_storage.join("sns")).unwrap();
+            let sess = open_encrypted_db(&db_storage.join("session/session.db"), TEST_KEY_HEX);
+            sess.execute_batch("CREATE TABLE SessionTable (username TEXT PRIMARY KEY);").unwrap();
+            drop(sess);
+
+            let sns = open_encrypted_db(&db_storage.join("sns/sns.db"), TEST_KEY_HEX);
+            let xml = "<TimelineObject><username>wxid_owner</username><createTime>1710000000</createTime><contentDesc>今天天气真好</contentDesc><location city=\"杭州\" poiName=\"西湖\"/><ContentObject><contentStyle>1</contentStyle></ContentObject></TimelineObject>";
+            sns.execute_batch(
+                "CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT);",
+            )
+            .unwrap();
+            sns.execute(
+                "INSERT INTO SnsTimeLine VALUES (1001, 'wxid_owner', ?1)",
+                rusqlite::params![xml],
+            )
+            .unwrap();
+            drop(sns);
+
+            let layout = crate::wcdb::inspect_layout(&db_storage).unwrap();
+            let empty_keys = std::collections::HashMap::new();
+            let data = crate::wcdb::read_sns_detailed_report(
+                &layout,
+                Some(TEST_KEY_HEX),
+                &empty_keys,
+                None,
+                "wxid_owner",
+                None,
+                None,
+            )
+            .expect("should read XML-only SnsTimeLine");
+            assert_eq!(data.posts.len(), 1);
+            assert_eq!(data.posts[0].sent_at_unix_ms, 1_710_000_000_000);
+            assert_eq!(data.posts[0].content_type, 1);
+            assert_eq!(data.posts[0].caption, "今天天气真好");
+            assert_eq!(data.posts[0].location, "杭州 · 西湖");
+
+            let annual = crate::wcdb::read_sns_annual_stats(
+                &layout,
+                Some(TEST_KEY_HEX),
+                &empty_keys,
+                None,
+                "wxid_owner",
+                None,
+                None,
+            )
+            .expect("annual stats delegates to detailed report");
+            assert_eq!(annual.posts, 1);
+            assert_eq!(annual.post_types.get(&1), Some(&1));
+        }
+
+        // Case 2: FeedsV20 + CommentV20 camelCase schema
+        {
+            let acc_dir = root.join("acc2");
+            let db_storage = acc_dir.join("db_storage");
+            fs::create_dir_all(db_storage.join("session")).unwrap();
+            fs::create_dir_all(db_storage.join("sns")).unwrap();
+            let sess = open_encrypted_db(&db_storage.join("session/session.db"), TEST_KEY_HEX);
+            sess.execute_batch("CREATE TABLE SessionTable (username TEXT PRIMARY KEY);").unwrap();
+            drop(sess);
+
+            let sns = open_encrypted_db(&db_storage.join("sns/sns.db"), TEST_KEY_HEX);
+            sns.execute_batch(
+                "CREATE TABLE FeedsV20 (FeedId TEXT, CreateTime INTEGER, Type INTEGER, UserName TEXT, Content TEXT);
+                 CREATE TABLE CommentV20 (FeedId TEXT, FromUserName TEXT, ToUserName TEXT, CommentType INTEGER, CreateTime INTEGER);
+                 INSERT INTO FeedsV20 VALUES ('f1', 1710000100, 2, 'wxid_me', '<TimelineObject><contentDesc>纯文字测试</contentDesc></TimelineObject>');
+                 INSERT INTO FeedsV20 VALUES ('f2', 1710000200, 1, 'wxid_friend', '<TimelineObject><contentDesc>好友动态</contentDesc></TimelineObject>');
+                 INSERT INTO CommentV20 VALUES ('f1', 'wxid_friend', 'wxid_me', 1, 1710000300);
+                 INSERT INTO CommentV20 VALUES ('f1', 'wxid_bob', 'wxid_me', 2, 1710000400);
+                 INSERT INTO CommentV20 VALUES ('f2', 'wxid_me', 'wxid_friend', 1, 1710000500);",
+            )
+            .unwrap();
+            drop(sns);
+
+            let layout = crate::wcdb::inspect_layout(&db_storage).unwrap();
+            let empty_keys = std::collections::HashMap::new();
+            let data = crate::wcdb::read_sns_detailed_report(
+                &layout,
+                Some(TEST_KEY_HEX),
+                &empty_keys,
+                None,
+                "wxid_me",
+                None,
+                None,
+            )
+            .expect("should read FeedsV20 + CommentV20");
+            assert_eq!(data.posts.len(), 1);
+            assert_eq!(data.posts[0].content_type, 2);
+            assert!(data.interactions_available);
+            assert_eq!(data.likes_received, 1);
+            assert_eq!(data.comments_received, 1);
+            assert_eq!(data.likes_given, 1);
+            assert_eq!(data.top_likers[0].0, "wxid_friend");
+            assert_eq!(data.top_liked_authors[0].0, "wxid_friend");
+        }
+
+        // Case 3: require_open_account auto-derives missing sns/sns.db key from wcdb_passphrase_hex
+        {
+            let acc_dir = root.join("acc3");
+            let db_storage = acc_dir.join("db_storage");
+            fs::create_dir_all(db_storage.join("session")).unwrap();
+            fs::create_dir_all(db_storage.join("sns")).unwrap();
+            let passphrase = "sns-passphrase-2026!";
+            let passphrase_hex = hex::encode(passphrase.as_bytes());
+
+            let create_db = |rel: &str, sql: &str| {
+                let conn = Connection::open(db_storage.join(rel)).unwrap();
+                conn.execute_batch(&format!(
+                    "PRAGMA key = '{passphrase}';
+                     PRAGMA cipher_page_size = 4096;
+                     PRAGMA kdf_iter = 256000;
+                     PRAGMA cipher_hmac_algorithm = HMAC_SHA512;
+                     PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;
+                     {sql}"
+                ))
+                .unwrap();
+            };
+            create_db("session/session.db", "CREATE TABLE SessionTable (username TEXT PRIMARY KEY);");
+            create_db("sns/sns.db", "CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT);");
+
+            let mut per_db_keys = std::collections::HashMap::new();
+            let derived_sess = crate::accounts::sync_derived_shard_keys(
+                &db_storage,
+                Some(&passphrase_hex),
+                &mut per_db_keys,
+                None,
+            );
+            assert_eq!(derived_sess, 2);
+            // Drop sns/sns.db key so require_open_account must re-derive it.
+            per_db_keys.remove("sns/sns.db");
+            assert!(!per_db_keys.contains_key("sns/sns.db"));
+
+            let (_vguard, vroot) = make_temp_dir("weflow-sns-vault");
+            let vault = make_vault(&vroot);
+            let acc_id = "acc-sns-sync".to_string();
+            vault
+                .mutate(|state| {
+                    state.accounts.push(crate::vault::StoredAccount {
+                        id: acc_id.clone(),
+                        subject_id: "wxid_me".to_string(),
+                        display_name: "我".to_string(),
+                        data_source_path: db_storage.to_string_lossy().to_string(),
+                        wcdb_passphrase_hex: Some(passphrase_hex.clone()),
+                        per_db_keys,
+                        usable: true,
+                        verified: true,
+                        selected: true,
+                        session_identity: source_identity::identify(&db_storage.join("session/session.db")).ok(),
+                        ..Default::default()
+                    });
+                    Ok(())
+                })
+                .unwrap();
+
+            let (opened, _layout, _snap) = crate::accounts::require_open_account(&vault, &acc_id).unwrap();
+            assert!(
+                opened.per_db_keys.keys().any(|k| k.eq_ignore_ascii_case("sns/sns.db")),
+                "require_open_account must derive missing sns/sns.db key"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sns_multi_table_multi_db_dedup_message_tmp3_and_malformed_xml() {
+        let (_guard, root) = make_temp_dir("weflow-sns-multitable");
+        let db_storage = root.join("acc").join("db_storage");
+        fs::create_dir_all(db_storage.join("session")).unwrap();
+        fs::create_dir_all(db_storage.join("sns")).unwrap();
+
+        let sess = open_encrypted_db(&db_storage.join("session/session.db"), TEST_KEY_HEX);
+        sess.execute_batch("CREATE TABLE SessionTable (username TEXT PRIMARY KEY);").unwrap();
+        drop(sess);
+
+        // Timestamps in 2025 (UTC):
+        let ts_2025_01: i64 = 1_736_000_000; // 2025-01-04
+        let ts_2025_03: i64 = 1_741_000_000; // 2025-03-03
+        let ts_2025_11: i64 = 1_762_000_000; // 2025-11-01
+        let ts_2025_12: i64 = 1_765_000_000; // 2025-12-06
+
+        let sns = open_encrypted_db(&db_storage.join("sns/sns.db"), TEST_KEY_HEX);
+        sns.execute_batch(
+            "CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT);
+             CREATE TABLE SnsUserPage (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT);
+             CREATE TABLE SnsMessage_tmp3 (
+                 local_id INTEGER PRIMARY KEY,
+                 create_time INTEGER,
+                 type INTEGER,
+                 feed_id TEXT,
+                 from_username TEXT,
+                 to_username TEXT,
+                 content TEXT
+             );",
+        )
+        .unwrap();
+
+        let xml_2001 = format!(
+            "<TimelineObject><username>wxid_me</username><createTime>{ts_2025_11}</createTime><contentDesc>十一月动态</contentDesc><ContentObject><contentStyle>2</contentStyle></ContentObject></TimelineObject>"
+        );
+        // Leading binary/non-XML prefix + unescaped '&' before <createTime>
+        let mut blob_2002: Vec<u8> = vec![0x01, 0x02, 0x03];
+        blob_2002.extend_from_slice(
+            format!(
+                "<TimelineObject><username>wxid_me</username><contentDesc>a & b 十二月</contentDesc><createTime>{ts_2025_12}</createTime><ContentObject><contentStyle>1</contentStyle></ContentObject></TimelineObject>"
+            )
+            .as_bytes(),
+        );
+        let xml_1001 = format!(
+            "<TimelineObject><username>wxid_me</username><createTime>{ts_2025_03}</createTime><contentDesc>三月相册</contentDesc><ContentObject><contentStyle>2</contentStyle></ContentObject></TimelineObject>"
+        );
+
+        sns.execute(
+            "INSERT INTO SnsTimeLine VALUES (2001, 'wxid_me', ?1)",
+            rusqlite::params![xml_2001],
+        )
+        .unwrap();
+        sns.execute(
+            "INSERT INTO SnsTimeLine VALUES (2002, 'wxid_me', ?1)",
+            rusqlite::params![blob_2002],
+        )
+        .unwrap();
+        sns.execute(
+            "INSERT INTO SnsUserPage VALUES (1001, 'wxid_me', ?1)",
+            rusqlite::params![xml_1001],
+        )
+        .unwrap();
+        // Duplicate tid=2002 in SnsUserPage must be deduplicated
+        sns.execute(
+            "INSERT INTO SnsUserPage VALUES (2002, 'wxid_me', ?1)",
+            rusqlite::params![blob_2002],
+        )
+        .unwrap();
+
+        sns.execute_batch(&format!(
+            "INSERT INTO SnsMessage_tmp3 VALUES (1, {ts_2025_11}, 1, '2001', 'wxid_alice', 'wxid_me', '');
+             INSERT INTO SnsMessage_tmp3 VALUES (2, {ts_2025_11}, 2, '2001', 'wxid_bob', 'wxid_me', '真不错');
+             INSERT INTO SnsMessage_tmp3 VALUES (3, {ts_2025_11}, 5, '2001', 'wxid_sys', 'wxid_me', '');"
+        ))
+        .unwrap();
+        drop(sns);
+
+        // Second file sns/sns_1.db with older historical post
+        let sns1 = open_encrypted_db(&db_storage.join("sns/sns_1.db"), TEST_KEY_HEX);
+        sns1.execute_batch("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT);")
+            .unwrap();
+        let xml_900 = format!(
+            "<TimelineObject><username>wxid_me</username><createTime>{ts_2025_01}</createTime><contentDesc>一月历史</contentDesc><ContentObject><contentStyle>2</contentStyle></ContentObject></TimelineObject>"
+        );
+        sns1.execute(
+            "INSERT INTO SnsTimeLine VALUES (900, 'wxid_me', ?1)",
+            rusqlite::params![xml_900],
+        )
+        .unwrap();
+        drop(sns1);
+
+        let layout = crate::wcdb::inspect_layout(&db_storage).unwrap();
+        assert_eq!(layout.sns_dbs.len(), 2, "must discover both sns.db and sns_1.db");
+
+        let empty_keys = std::collections::HashMap::new();
+        let data = crate::wcdb::read_sns_detailed_report(
+            &layout,
+            Some(TEST_KEY_HEX),
+            &empty_keys,
+            None,
+            "wxid_me",
+            None,
+            None,
+        )
+        .expect("should merge across sns DBs and tables");
+
+        assert_eq!(data.posts.len(), 4, "must return 4 unique posts without duplicates");
+        assert_eq!(
+            data.posts.iter().map(|p| p.sent_at_unix_ms).collect::<Vec<_>>(),
+            vec![
+                ts_2025_01 * 1000,
+                ts_2025_03 * 1000,
+                ts_2025_11 * 1000,
+                ts_2025_12 * 1000,
+            ]
+        );
+        assert_eq!(data.posts[3].caption, "a & b 十二月");
+        assert_eq!(data.posts[3].content_type, 1);
+        assert!(data.interactions_available);
+        assert_eq!(data.likes_received, 1);
+        assert_eq!(data.comments_received, 1);
+    }
+
+    #[test]
+    fn test_pat_messages_wechat4_and_legacy_parity_and_shares_report() {
+        let (_guard, root) = make_temp_dir("weflow-pat-parity");
+        let db_storage = root.join("acc").join("db_storage");
+        fs::create_dir_all(db_storage.join("session")).unwrap();
+        fs::create_dir_all(db_storage.join("message")).unwrap();
+
+        let sess = open_encrypted_db(&db_storage.join("session/session.db"), TEST_KEY_HEX);
+        sess.execute_batch("CREATE TABLE SessionTable (username TEXT PRIMARY KEY);").unwrap();
+        drop(sess);
+
+        let priv_tbl = format!("Msg_{}", crate::wcdb::md5_hex("wxid_dave"));
+        let grp_tbl = format!("Msg_{}", crate::wcdb::md5_hex("room1@chatroom"));
+        let conn = open_encrypted_db(&db_storage.join("message/message_0.db"), TEST_KEY_HEX);
+        conn.execute_batch(&format!(
+            "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+             INSERT INTO Name2Id VALUES (1, 'wxid_self_0001'), (2, 'wxid_dave');
+             CREATE TABLE {priv_tbl} (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, sort_seq INTEGER, real_sender_id INTEGER, create_time INTEGER, status INTEGER, message_content BLOB, compress_content BLOB, source TEXT);
+             CREATE TABLE {grp_tbl} (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, sort_seq INTEGER, real_sender_id INTEGER, create_time INTEGER, status INTEGER, message_content BLOB, compress_content BLOB, source TEXT);"
+        ))
+        .unwrap();
+
+        let pat4_xml = "<msg><patMsg><recordNum>2</recordNum><records><record><fromUser>wxid_self_0001</fromUser><pattedUser>wxid_dave</pattedUser><templete>\"${wxid_self_0001}\" 拍了拍 \"${wxid_dave}\"</templete></record><record><fromUser>wxid_dave</fromUser><pattedUser>wxid_self_0001</pattedUser><templete>\"${wxid_dave}\" 拍了拍 \"${wxid_self_0001}\"</templete></record></records></patMsg></msg>";
+        let pat4_zstd = zstd::stream::encode_all(pat4_xml.as_bytes(), 3).unwrap();
+        let base = 1_740_000_000i64;
+        let insert_priv = format!("INSERT INTO {priv_tbl} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)");
+        conn.execute(
+            &insert_priv,
+            rusqlite::params![1, 101i64, 266287972401i64, base * 1000, 0i64, base, 0i64, Vec::<u8>::new(), pat4_zstd, ""],
+        )
+        .unwrap();
+        conn.execute(
+            &insert_priv,
+            rusqlite::params![2, 102i64, 10000i64, (base + 10) * 1000, 0i64, base + 10, 0i64, "你拍了拍\"Dave\"的肩膀", Vec::<u8>::new(), ""],
+        )
+        .unwrap();
+        conn.execute(
+            &insert_priv,
+            rusqlite::params![3, 103i64, 10000i64, (base + 20) * 1000, 0i64, base + 20, 0i64, "\"Dave\"拍了拍你", Vec::<u8>::new(), ""],
+        )
+        .unwrap();
+        conn.execute(
+            &insert_priv,
+            rusqlite::params![4, 104i64, 10000i64, (base + 30) * 1000, 0i64, base + 30, 0i64, "你们已添加了好友", Vec::<u8>::new(), ""],
+        )
+        .unwrap();
+        conn.execute(
+            &insert_priv,
+            rusqlite::params![5, 105i64, 1i64, (base + 40) * 1000, 1i64, base + 40, 2i64, "哈哈我拍了拍他", Vec::<u8>::new(), ""],
+        )
+        .unwrap();
+
+        let grp_pat = "<sysmsg type=\"patmsg\"><patMsg><fromUser>wxid_dave</fromUser><pattedUser>wxid_self_0001</pattedUser></patMsg></sysmsg>";
+        let insert_grp = format!("INSERT INTO {grp_tbl} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)");
+        conn.execute(
+            &insert_grp,
+            rusqlite::params![1, 201i64, 10002i64, (base + 50) * 1000, 2i64, base + 50, 0i64, grp_pat, Vec::<u8>::new(), ""],
+        )
+        .unwrap();
+        drop(conn);
+
+        let layout = crate::wcdb::inspect_layout(&db_storage).unwrap();
+        let empty_keys = std::collections::HashMap::new();
+        let pool = crate::wcdb::MessageShardPool::open(&layout, Some(TEST_KEY_HEX), &empty_keys, None);
+
+        let full = pool
+            .read_conversation_messages_with_mode(
+                "wxid_dave",
+                "wxid_self_0001",
+                None,
+                None,
+                crate::wcdb::MessageReadMode::Full,
+            )
+            .unwrap();
+        let mut priv_agg = pool
+            .read_conversation_messages_with_mode(
+                "wxid_dave",
+                "wxid_self_0001",
+                None,
+                None,
+                crate::wcdb::MessageReadMode::PrivateAggregate,
+            )
+            .unwrap();
+        priv_agg.sort_by_key(|m| m.local_id);
+        let annual_agg = pool
+            .read_conversation_messages_with_mode(
+                "wxid_dave",
+                "wxid_self_0001",
+                None,
+                None,
+                crate::wcdb::MessageReadMode::AnnualAggregate,
+            )
+            .unwrap();
+
+        assert_eq!(full.len(), 5);
+        assert_eq!(priv_agg.len(), 5);
+        assert_eq!(annual_agg.len(), 5);
+        for i in 0..5 {
+            assert_eq!(priv_agg[i].is_system, full[i].is_system);
+            assert_eq!(priv_agg[i].direction, full[i].direction);
+            assert_eq!(priv_agg[i].aggregate_category, full[i].aggregate_category);
+            assert_eq!(priv_agg[i].export_kind, full[i].export_kind);
+
+            assert_eq!(annual_agg[i].is_system, full[i].is_system);
+            assert_eq!(annual_agg[i].direction, full[i].direction);
+            assert_eq!(annual_agg[i].aggregate_category, full[i].aggregate_category);
+            assert_eq!(annual_agg[i].export_kind, full[i].export_kind);
+        }
+
+        // Row 1 (266287972401), Row 2 (你拍了拍), Row 3 (拍了拍你)
+        assert_eq!(full[0].aggregate_category, "pat");
+        assert!(!full[0].is_system);
+        assert_eq!(full[0].direction, 2);
+        assert_eq!(full[1].aggregate_category, "pat");
+        assert!(!full[1].is_system);
+        assert_eq!(full[1].direction, 2);
+        assert_eq!(full[2].aggregate_category, "pat");
+        assert!(!full[2].is_system);
+        assert_eq!(full[2].direction, 1);
+
+        // Non-pat 10000 and normal text 1
+        assert!(full[3].is_system);
+        assert_eq!(full[3].aggregate_category, "other");
+        assert!(!full[4].is_system);
+        assert_eq!(full[4].aggregate_category, "text");
+
+        let grp_msgs = pool
+            .read_conversation_messages("room1@chatroom", "wxid_self_0001", None, None)
+            .unwrap();
+        assert_eq!(grp_msgs.len(), 1);
+        assert_eq!(grp_msgs[0].aggregate_category, "pat");
+        assert!(!grp_msgs[0].is_system);
+
+        let self_ids = crate::wcdb::collect_self_ids(
+            &layout,
+            Some(TEST_KEY_HEX),
+            &empty_keys,
+            None,
+            "wxid_self_0001",
+        );
+        let per_conv = vec![
+            (
+                crate::aggregate::TargetConv {
+                    id: "wxid_dave".to_string(),
+                    display_name: "Dave".to_string(),
+                },
+                Ok(full),
+            ),
+            (
+                crate::aggregate::TargetConv {
+                    id: "room1@chatroom".to_string(),
+                    display_name: "测试群".to_string(),
+                },
+                Ok(grp_msgs),
+            ),
+        ];
+        let raw = crate::aggregate_reports::serialize_shares_report(
+            &per_conv,
+            &self_ids,
+            0,
+            None,
+            None,
+            480,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["pats"]["total"], 5);
+        assert_eq!(v["pats"]["sent"], 2);
+        assert_eq!(v["pats"]["received"], 2);
+        assert_eq!(v["pats"]["group_pats"], 1);
+        assert_eq!(v["pats"]["top_partners"][0]["conversation_id"], "wxid_dave");
+        assert_eq!(v["pats"]["top_partners"][0]["count"], 4);
+    }
+
+    #[test]
+    fn test_exclude_filehelper_emoticon_resolver_and_annual_summaries() {
+        use aes::cipher::BlockEncrypt;
+        use aes::Aes128;
+        use md5::{Digest, Md5};
+
+        let (_guard, root) = make_temp_dir("weflow-annual-summary-ext");
+        let acc_dir = root.join("wxid_me_ab12");
+        let db_storage = acc_dir.join("db_storage");
+        fs::create_dir_all(db_storage.join("session")).unwrap();
+        fs::create_dir_all(db_storage.join("message")).unwrap();
+        fs::create_dir_all(db_storage.join("emoticon")).unwrap();
+        fs::create_dir_all(acc_dir.join("cache/2026-12/Emoticon")).unwrap();
+
+        // 1. Verify filehelper, weixin, gh_test, mphelper are excluded while wxid_* and @openim are kept
+        let mk_conv = |id: &str, kind: i32, name: &str| crate::wcdb::ConversationRow {
+            id: id.to_string(),
+            kind,
+            display_name: name.to_string(),
+            avatar_uri: String::new(),
+            last_activity_unix_ms: 0,
+            preview: String::new(),
+            sort_timestamp: None,
+            is_folded: None,
+            is_pinned: None,
+            official_account_kind: 0,
+            unread_count: None,
+            is_muted: None,
+            remark: None,
+            nickname: None,
+        };
+        let all_convs = vec![
+            mk_conv("wxid_alice", 1, "Alice"),
+            mk_conv("123456@openim", 1, "企微同事"),
+            mk_conv("filehelper", 1, "文件传输助手"), // even if stale DB tagged kind=1
+            mk_conv("weixin", 1, "微信团队"),
+            mk_conv("gh_test", 3, "公众号"),
+            mk_conv("mphelper", 1, "公众平台助手"),
+            mk_conv("room1@chatroom", 2, "测试群"),
+        ];
+        let empty_excl = std::collections::HashSet::new();
+        for scope in [1, 3, 10, 13] {
+            let (selected, _) =
+                crate::aggregate::select_target_conversations(scope, "", &[], &all_convs, &empty_excl);
+            let ids: Vec<&str> = selected.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, vec!["wxid_alice", "123456@openim"], "scope {scope} must keep only friends");
+        }
+        let (s14, _) =
+            crate::aggregate::select_target_conversations(14, "", &[], &all_convs, &empty_excl);
+        let ids14: Vec<&str> = s14.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids14,
+            vec!["wxid_alice", "123456@openim", "room1@chatroom"],
+            "scope 14 must exclude filehelper and system/official accounts"
+        );
+
+        // 2. Setup minimal session.db + emoticon.db with AES-128-CBC PersistStore bundle + >120KiB PNG cache
+        let sess = open_encrypted_db(&db_storage.join("session/session.db"), TEST_KEY_HEX);
+        sess.execute_batch("CREATE TABLE SessionTable (username TEXT PRIMARY KEY);").unwrap();
+        drop(sess);
+
+        let large_md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        // Build a valid >120 KiB PNG (160 KiB payload)
+        let mut big_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        big_png.resize(160 * 1024, 0x33);
+        fs::write(
+            acc_dir.join(format!("cache/2026-12/Emoticon/{large_md5}_thumb.png")),
+            &big_png,
+        )
+        .unwrap();
+
+        let store_md5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let pkg_id = "pkg_demo_01";
+        let pkg_md5 = crate::wcdb::md5_hex(pkg_id);
+        let small_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D];
+        let uin_dir = acc_dir.join("msg/mmkv");
+        fs::create_dir_all(&uin_dir).unwrap();
+        // Write uin candidate via key_info file or account folder suffix — easiest: use derive_emoticon_aes_key_candidates directly
+        // Actually write account docs config under Documents/app_data/login/wxid_me/ so collect_uin_candidates picks it up
+        let key_candidates = crate::media::derive_emoticon_aes_key_candidates(&acc_dir, Some("wxid_me"));
+        let store_dir = acc_dir
+            .join("business/emoticon/PersistStore")
+            .join(&pkg_md5[..2]);
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let bundle_bytes = if let Some(key) = key_candidates.first() {
+            use aes::cipher::KeyInit;
+            let cipher = Aes128::new(aes::cipher::generic_array::GenericArray::from_slice(key));
+            let pad_len = 16 - (small_png.len() % 16);
+            let mut plain = small_png.clone();
+            plain.extend(std::iter::repeat(pad_len as u8).take(pad_len));
+            let mut prev = *key;
+            let mut ct = Vec::with_capacity(plain.len());
+            for chunk in plain.chunks_exact(16) {
+                let mut block = [0u8; 16];
+                for i in 0..16 {
+                    block[i] = chunk[i] ^ prev[i];
+                }
+                cipher.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(&mut block));
+                ct.extend_from_slice(&block);
+                prev = block;
+            }
+            ct
+        } else {
+            small_png.clone()
+        };
+        let _ = Md5::digest(b"");
+        fs::write(store_dir.join(&pkg_md5), &bundle_bytes).unwrap();
+
+        let emo_conn = open_encrypted_db(&db_storage.join("emoticon/emoticon.db"), TEST_KEY_HEX);
+        emo_conn
+            .execute_batch(&format!(
+                "CREATE TABLE kStoreEmoticonFilesTable (package_id_ TEXT, md5_ TEXT, emoticon_offset_ INTEGER, emoticon_size_ INTEGER, thumb_offset_ INTEGER, thumb_size_ INTEGER);
+                 INSERT INTO kStoreEmoticonFilesTable VALUES ('{pkg_id}', '{store_md5}', 0, {}, 0, {});",
+                small_png.len(),
+                small_png.len()
+            ))
+            .unwrap();
+        drop(emo_conn);
+
+        let layout = crate::wcdb::inspect_layout(&db_storage).unwrap();
+        let acc = crate::vault::StoredAccount {
+            id: "acc-summary".to_string(),
+            subject_id: "wxid_me".to_string(),
+            display_name: "我".to_string(),
+            data_source_path: db_storage.to_string_lossy().to_string(),
+            database_key_hex: Some(TEST_KEY_HEX.to_string()),
+            usable: true,
+            verified: true,
+            selected: true,
+            ..Default::default()
+        };
+
+        let mut resolver = crate::media::EmoticonPreviewResolver::new(&acc, &layout, None);
+        let uri_big = resolver
+            .load_preview_data_uri(large_md5)
+            .expect("must load >120KiB PNG under cache/2026-12/Emoticon/<md5>_thumb.png");
+        assert!(uri_big.starts_with("data:image/png;base64,"));
+        let uri_store = resolver
+            .load_preview_data_uri(store_md5)
+            .expect("must load PersistStore entry");
+        assert!(uri_store.starts_with("data:image/png;base64,"));
+
+        // 3. Verify serialize_annual_report populates media_summary and shares_summary
+        let mk_m = |id: i32, dir: i32, cat: &'static str, kind: &'static str, raw: &str, md5s: Vec<String>, voice_ms: Option<u64>| crate::wcdb::ParsedMessage {
+            id: id.to_string(),
+            conversation_id: "wxid_alice".to_string(),
+            local_id: id,
+            server_id: id as i64,
+            sent_at_unix_ms: 1_740_000_000_000 + (id as i64) * 1000,
+            sort_seq: id as i64,
+            direction: dir,
+            export_kind: kind,
+            aggregate_category: cat,
+            is_system: false,
+            text: String::new(),
+            raw_content: raw.to_string(),
+            raw_source: String::new(),
+            sender_id: if dir == 2 { "wxid_me" } else { "wxid_alice" }.to_string(),
+            source_type: 1,
+            voice_transcript: String::new(),
+            media_md5s: md5s,
+            media_size_bytes: None,
+            voice_duration_ms: voice_ms,
+            file_name: None,
+            is_pat_all: false,
+            is_pat_self_mention: false,
+            display_json: Vec::new(),
+        };
+
+        let alice_msgs = vec![
+            mk_m(1, 2, "emoji", "emoji", "", vec![large_md5.to_string()], None),
+            mk_m(2, 1, "emoji", "emoji", "", vec![store_md5.to_string()], None),
+            mk_m(3, 2, "voice", "voice", "", vec![], Some(12_500)),
+            mk_m(4, 1, "link", "link", "<msg><appmsg><url>https://www.bilibili.com/video/BV1</url></appmsg></msg>", vec![], None),
+            mk_m(5, 2, "mini_program", "link", "<msg><appmsg><sourcedisplayname>瑞幸咖啡</sourcedisplayname></appmsg></msg>", vec![], None),
+            mk_m(6, 1, "location", "location", "<msg><location poiname=\"西湖\" city=\"杭州\" /></msg>", vec![], None),
+            mk_m(7, 3, "pat", "system", "<msg><patMsg><fromUser>wxid_me</fromUser><pattedUser>wxid_alice</pattedUser></patMsg></msg>", vec![], None),
+        ];
+
+        let raw_ann = crate::aggregate::serialize_annual_report(
+            &acc,
+            &layout,
+            &root,
+            &[(
+                crate::aggregate::TargetConv {
+                    id: "wxid_alice".to_string(),
+                    display_name: "Alice".to_string(),
+                },
+                Ok(alice_msgs),
+            )],
+            0,
+            None,
+            None,
+            480,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw_ann).unwrap();
+        assert_eq!(v["media_summary"]["emojis"], 2);
+        assert_eq!(v["media_summary"]["voices"], 1);
+        assert_eq!(v["media_summary"]["voice_duration_ms"], 12_500);
+        assert_eq!(v["media_summary"]["total_media"], 3);
+        assert_eq!(v["media_summary"]["top_emojis"].as_array().unwrap().len(), 2);
+        assert!(v["media_summary"]["top_emojis"][0]["preview_data_uri"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(v["media_summary"]["top_emoji_friend"]["conversation_id"], "wxid_alice");
+
+        assert_eq!(v["shares_summary"]["total_shares"], 4);
+        assert_eq!(v["shares_summary"]["links_count"], 1);
+        assert_eq!(v["shares_summary"]["mini_programs_count"], 1);
+        assert_eq!(v["shares_summary"]["locations_count"], 1);
+        assert_eq!(v["shares_summary"]["pats_count"], 1);
+        assert_eq!(v["shares_summary"]["pats_sent"], 1);
+        assert_eq!(v["shares_summary"]["pats_received"], 0);
+        assert_eq!(v["shares_summary"]["top_platforms"][0]["platform"], "哔哩哔哩");
+        assert_eq!(v["shares_summary"]["top_apps"][0]["name"], "瑞幸咖啡");
+        assert_eq!(v["shares_summary"]["top_places"][0]["label"], "西湖");
+        assert_eq!(v["shares_summary"]["top_pat_friend"]["conversation_id"], "wxid_alice");
+    }
+
+    #[test]
+    fn test_exact_contact_lookup_chatroom_ext_buffer_and_head_image() {
+        let (_guard, root) = make_temp_dir("exact-contact-lookup");
+        let acc_dir = root.join("wxid_me_abcd");
+        let db_storage = acc_dir.join("db_storage");
+        fs::create_dir_all(db_storage.join("session")).unwrap();
+        fs::create_dir_all(db_storage.join("contact")).unwrap();
+        fs::create_dir_all(db_storage.join("head_image")).unwrap();
+
+        let sess = open_encrypted_db(&db_storage.join("session/session.db"), TEST_KEY_HEX);
+        sess.execute_batch("CREATE TABLE SessionTable (username TEXT PRIMARY KEY);").unwrap();
+        drop(sess);
+
+        let encode_varint = |mut v: u64, dst: &mut Vec<u8>| {
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                dst.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        };
+        let encode_str_field = |field: u64, s: &str, dst: &mut Vec<u8>| {
+            encode_varint((field << 3) | 2, dst);
+            encode_varint(s.len() as u64, dst);
+            dst.extend_from_slice(s.as_bytes());
+        };
+        let encode_member = |wxid: &str, name: &str| -> Vec<u8> {
+            let mut m = Vec::new();
+            encode_str_field(1, wxid, &mut m);
+            encode_str_field(2, name, &mut m);
+            let mut wrap = Vec::new();
+            encode_varint((1 << 3) | 2, &mut wrap);
+            encode_varint(m.len() as u64, &mut wrap);
+            wrap.extend_from_slice(&m);
+            wrap
+        };
+        let raw_pb = encode_member("wxid_raw_member", "群友原始");
+        let zstd_source = encode_member("wxid_zstd_member", "群友压缩");
+        let zstd_pb = zstd::stream::encode_all(zstd_source.as_slice(), 0).unwrap();
+
+        let c_conn = open_encrypted_db(&db_storage.join("contact/contact.db"), TEST_KEY_HEX);
+        c_conn
+            .execute_batch(
+                "CREATE TABLE contact (username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT, alias TEXT, small_head_url TEXT, big_head_url TEXT, local_type INTEGER, flag INTEGER, verify_flag INTEGER, encrypt_username TEXT);
+                 CREATE TABLE stranger (username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT, alias TEXT, small_head_url TEXT, big_head_url TEXT, local_type INTEGER, encrypt_username TEXT);
+                 CREATE TABLE chat_room (username TEXT PRIMARY KEY, ext_buffer BLOB);
+                 INSERT INTO contact VALUES ('wxid_merged', '', '', '', '', '', 1, 0, 0, '');
+                 INSERT INTO stranger VALUES ('wxid_merged', '陌生人昵称', '', 'merged_alias', '', '', 3, 'v3_ticket_123');",
+            )
+            .unwrap();
+        c_conn
+            .execute(
+                "INSERT INTO chat_room (username, ext_buffer) VALUES (?1, ?2)",
+                rusqlite::params!["room_raw@chatroom", raw_pb],
+            )
+            .unwrap();
+        c_conn
+            .execute(
+                "INSERT INTO chat_room (username, ext_buffer) VALUES (?1, ?2)",
+                rusqlite::params!["room_zstd@chatroom", zstd_pb],
+            )
+            .unwrap();
+        drop(c_conn);
+
+        let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9];
+        let h_conn = open_encrypted_db(&db_storage.join("head_image/head_image.db"), TEST_KEY_HEX);
+        h_conn
+            .execute_batch("CREATE TABLE head_image (username TEXT PRIMARY KEY, image_buffer BLOB);")
+            .unwrap();
+        h_conn
+            .execute(
+                "INSERT INTO head_image (username, image_buffer) VALUES (?1, ?2)",
+                rusqlite::params!["wxid_merged", jpeg_bytes],
+            )
+            .unwrap();
+        h_conn
+            .execute(
+                "INSERT INTO head_image (username, image_buffer) VALUES (?1, ?2)",
+                rusqlite::params!["wxid_raw_member", jpeg_bytes],
+            )
+            .unwrap();
+        drop(h_conn);
+
+        let (_vguard, vroot) = make_temp_dir("exact-contact-vault");
+        let vault = make_vault(&vroot);
+        let disc = handle_discover_accounts(
+            &vault,
+            DiscoverAccountsRequest {
+                source_location: acc_dir.to_string_lossy().to_string(),
+            },
+        )
+        .unwrap();
+        let acc_id = disc.accounts[0].id.clone();
+        handle_import_database_key(
+            &vault,
+            ImportDatabaseKeyRequest {
+                account_id: acc_id.clone(),
+                database_key: hex::decode(TEST_KEY_HEX).unwrap(),
+            },
+        )
+        .unwrap();
+
+        let query_contacts = |q: &str| {
+            handle_list_contacts(
+                &vault,
+                ContactsRequest {
+                    account_id: acc_id.clone(),
+                    query: q.to_string(),
+                    limit: 10,
+                    offset: 0,
+                    ascending: true,
+                    directory: None,
+                    lookup: None,
+                },
+            )
+            .unwrap()
+            .response
+            .unwrap()
+            .items
+        };
+
+        let merged = query_contacts("__alpha_contact_exact:wxid_merged");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].nickname, "陌生人昵称");
+        assert_eq!(merged[0].alias, "merged_alias");
+        assert!(merged[0].avatar_ref.starts_with("data:image/jpeg;base64,"));
+
+        let ticket = query_contacts("__alpha_contact_ticket:v3_ticket_123");
+        assert_eq!(ticket.len(), 1);
+        assert_eq!(ticket[0].username, "wxid_merged");
+        assert!(ticket[0].avatar_ref.starts_with("data:image/jpeg;base64,"));
+
+        let raw_member = query_contacts("__alpha_contact_exact:wxid_raw_member");
+        assert_eq!(raw_member.len(), 1);
+        assert_eq!(raw_member[0].nickname, "群友原始");
+        assert_eq!(raw_member[0].display_name, "群友原始");
+        assert!(raw_member[0].avatar_ref.starts_with("data:image/jpeg;base64,"));
+
+        let zstd_member = query_contacts("__alpha_contact_exact:wxid_zstd_member");
+        assert_eq!(zstd_member.len(), 1);
+        assert_eq!(zstd_member[0].nickname, "群友压缩");
+        assert_eq!(zstd_member[0].display_name, "群友压缩");
+
+        assert!(query_contacts("__alpha_contact_exact:wxid_missing").is_empty());
+    }
+
+    #[test]
+    fn test_received_emoticon_resolution_and_cdn_url_policy() {
+        let (_guard, root) = make_temp_dir("received-emoji-test");
+        let acc_dir = root.join("wxid_me_abcd");
+        let db_storage = acc_dir.join("db_storage");
+        fs::create_dir_all(db_storage.join("session")).unwrap();
+        fs::create_dir_all(db_storage.join("emoticon")).unwrap();
+        fs::create_dir_all(acc_dir.join("business/emoticon/Cache")).unwrap();
+        let conv_md5 = crate::wcdb::md5_hex("wxid_friend");
+        fs::create_dir_all(acc_dir.join(format!("msg/attach/{conv_md5}/2026-12/Img"))).unwrap();
+
+        let sess = open_encrypted_db(&db_storage.join("session/session.db"), TEST_KEY_HEX);
+        sess.execute_batch("CREATE TABLE SessionTable (username TEXT PRIMARY KEY);").unwrap();
+        drop(sess);
+
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D];
+        let encrypt_cbc = |plain_src: &[u8], key: &[u8; 16]| -> Vec<u8> {
+            use aes::cipher::{BlockEncrypt, KeyInit};
+            let cipher = aes::Aes128::new(aes::cipher::generic_array::GenericArray::from_slice(key));
+            let pad_len = 16 - (plain_src.len() % 16);
+            let mut plain = plain_src.to_vec();
+            plain.extend(std::iter::repeat(pad_len as u8).take(pad_len));
+            let mut prev = *key;
+            let mut ct = Vec::with_capacity(plain.len());
+            for chunk in plain.chunks_exact(16) {
+                let mut block = [0u8; 16];
+                for i in 0..16 {
+                    block[i] = chunk[i] ^ prev[i];
+                }
+                cipher.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(&mut block));
+                ct.extend_from_slice(&block);
+                prev = block;
+            }
+            ct
+        };
+
+        // 1. externmd5 / kNonStoreEmoticonTable.extern_md5
+        let ns_md5 = "11111111111111111111111111111111";
+        let ns_ext_md5 = "22222222222222222222222222222222";
+        fs::write(acc_dir.join(format!("business/emoticon/Cache/{ns_ext_md5}.png")), &png).unwrap();
+
+        // 2. Per-emoji aeskey in business/emoticon/Cache/thumb_<md5>.bin
+        let aes_md5 = "33333333333333333333333333333333";
+        let emoji_key: [u8; 16] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01];
+        fs::write(
+            acc_dir.join(format!("business/emoticon/Cache/thumb_{aes_md5}.bin")),
+            encrypt_cbc(&png, &emoji_key),
+        )
+        .unwrap();
+
+        // 3. msg/attach/<conv_md5>/<md5>.dat
+        let attach_md5 = "44444444444444444444444444444444";
+        let xor_key = 0x5Au8;
+        let xored_png: Vec<u8> = png.iter().map(|b| b ^ xor_key).collect();
+        fs::write(
+            acc_dir.join(format!("msg/attach/{conv_md5}/2026-12/Img/{attach_md5}.dat")),
+            &xored_png,
+        )
+        .unwrap();
+
+        // 4. ThumbStore-only entry (emoticon_size_ = 0, thumb_size_ > 0)
+        let thumb_only_md5 = "55555555555555555555555555555555";
+        let pkg_id = "pkg_thumb_only";
+        let pkg_md5 = crate::wcdb::md5_hex(pkg_id);
+        let thumb_store_dir = acc_dir.join("business/emoticon/ThumbStore").join(&pkg_md5[..2]);
+        fs::create_dir_all(&thumb_store_dir).unwrap();
+        fs::write(thumb_store_dir.join(&pkg_md5), &png).unwrap();
+
+        let emo_conn = open_encrypted_db(&db_storage.join("emoticon/emoticon.db"), TEST_KEY_HEX);
+        emo_conn
+            .execute_batch(&format!(
+                "CREATE TABLE kStoreEmoticonFilesTable (package_id_ TEXT, md5_ TEXT, emoticon_offset_ INTEGER, emoticon_size_ INTEGER, thumb_offset_ INTEGER, thumb_size_ INTEGER);
+                 INSERT INTO kStoreEmoticonFilesTable VALUES ('{pkg_id}', '{thumb_only_md5}', 0, 0, 0, {});
+                 CREATE TABLE kNonStoreEmoticonTable (md5 TEXT, extern_md5 TEXT, aes_key TEXT, cdn_url TEXT, thumb_url TEXT, encrypt_url TEXT, extern_url TEXT, tp_url TEXT);
+                 INSERT INTO kNonStoreEmoticonTable VALUES ('{ns_md5}', '{ns_ext_md5}', '', '', '', '', '', '');",
+                png.len()
+            ))
+            .unwrap();
+        drop(emo_conn);
+
+        let layout = crate::wcdb::inspect_layout(&db_storage).unwrap();
+        let acc = crate::vault::StoredAccount {
+            id: "acc-recv-emo".to_string(),
+            subject_id: "wxid_me".to_string(),
+            display_name: "我".to_string(),
+            data_source_path: db_storage.to_string_lossy().to_string(),
+            database_key_hex: Some(TEST_KEY_HEX.to_string()),
+            image_xor_key: Some(xor_key),
+            usable: true,
+            verified: true,
+            selected: true,
+            ..Default::default()
+        };
+
+        let mut resolver = crate::media::EmoticonPreviewResolver::new(&acc, &layout, None);
+        assert!(resolver
+            .load_preview_data_uri_with_hint(ns_md5, None)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let mut aes_hint = crate::media::EmojiResolveHint::default();
+        aes_hint.aes_keys.push(hex::encode(emoji_key));
+        assert!(resolver
+            .load_preview_data_uri_with_hint(aes_md5, Some(&aes_hint))
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let mut attach_hint = crate::media::EmojiResolveHint::default();
+        attach_hint.push_conv_md5(conv_md5);
+        assert!(resolver
+            .load_preview_data_uri_with_hint(attach_md5, Some(&attach_hint))
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        assert!(resolver
+            .load_preview_data_uri_with_hint(thumb_only_md5, None)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        // XML fallback with unescaped & in URL
+        let meta = crate::wcdb::extract_emoji_xml_meta(
+            r#"<msg><emoji md5="aaaa" externmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" aeskey="0102" cdnurl="http://emoji.qpic.cn/wx_emoji/abc?a=1&b=2" /></msg>"#,
+        );
+        assert_eq!(meta.extern_md5.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert_eq!(meta.cdn_url.as_deref(), Some("http://emoji.qpic.cn/wx_emoji/abc?a=1&b=2"));
+
+        // CDN URL allowlist / SSRF rejection
+        assert!(crate::media::is_allowed_emoji_cdn_url("https://emoji.qpic.cn/wx_emoji/abc"));
+        assert!(crate::media::is_allowed_emoji_cdn_url("http://mmbiz.qpic.cn/mmemoticon/xyz/0"));
+        assert!(crate::media::is_allowed_emoji_cdn_url("https://vweixinf.tc.qq.com/download?a=1"));
+        assert!(!crate::media::is_allowed_emoji_cdn_url("https://evil.com/emoji.png"));
+        assert!(!crate::media::is_allowed_emoji_cdn_url("http://127.0.0.1/secret"));
+        assert!(!crate::media::is_allowed_emoji_cdn_url("file:///etc/passwd"));
+        assert!(!crate::media::is_allowed_emoji_cdn_url("https://user@emoji.qpic.cn/x"));
+        assert!(!crate::media::is_allowed_emoji_cdn_url("https://emoji.qpic.cn:8080/x"));
+        assert!(!crate::media::is_allowed_emoji_cdn_url("https://notqpic.cn/x"));
     }
 }

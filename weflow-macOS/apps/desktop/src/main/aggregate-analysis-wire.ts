@@ -21,16 +21,54 @@ import { DUAL_ALGORITHM_VERSION, dualReportFromWire } from './aggregate-dual-wir
 import { FOOTPRINT_ALGORITHM_VERSION, footprintReportFromWire } from './aggregate-footprint-wire.ts'
 import { MENTION_ALGORITHM_VERSION, mentionReportFromWire } from './aggregate-mentions-wire.ts'
 import {
+  CHRONICLE_ALGORITHM_VERSION,
+  CIRCLE_ALGORITHM_VERSION,
+  GROUP_ANNUAL_ALGORITHM_VERSION,
+  GROUPS_ANNUAL_ALGORITHM_VERSION,
+  LEDGER_ALGORITHM_VERSION,
+  MAX_CIRCLE_CONVERSATIONS,
+  MEDIA_ALGORITHM_VERSION,
+  MIN_CIRCLE_CONVERSATIONS,
+  MOMENTS_ALGORITHM_VERSION,
+  SHARES_ALGORITHM_VERSION,
+  WORKLIFE_ALGORITHM_VERSION,
+  chronicleReportFromWire,
+  circleReportFromWire,
+  groupAnnualReportFromWire,
+  groupsAnnualReportFromWire,
+  ledgerReportFromWire,
+  mediaReportFromWire,
+  momentsReportFromWire,
+  sharesReportFromWire,
+  workLifeReportFromWire
+} from './aggregate-extra-reports-wire.ts'
+import {
   MAX_DAYS, MAX_DISPLAY_NAME, MAX_ID_LENGTH, MAX_MONTHS, boolean, categories, count, date, decodeReport, directions, invalid, list, month,
   nullable, nullableDate, nullableMs, object, text, utcOffset, weekdayHourCounts
 } from './aggregate-wire-fields.ts'
 
 // Engine enum numbers (engine.proto); literals keep this module free of runtime
 // generated-code imports, like persona-profile-wire.
-const WIRE_SCOPES: Record<AggregateScope, WireScope> = { private: 1 as WireScope, group: 2 as WireScope, annual: 3 as WireScope, dual: 4 as WireScope, mentions: 5 as WireScope, footprint: 6 as WireScope }
+const WIRE_SCOPES: Record<AggregateScope, WireScope> = {
+  private: 1 as WireScope,
+  group: 2 as WireScope,
+  annual: 3 as WireScope,
+  dual: 4 as WireScope,
+  mentions: 5 as WireScope,
+  footprint: 6 as WireScope,
+  group_annual: 7 as WireScope,
+  groups_annual: 8 as WireScope,
+  moments: 9 as WireScope,
+  media: 10 as WireScope,
+  ledger: 11 as WireScope,
+  worklife: 12 as WireScope,
+  chronicle: 13 as WireScope,
+  shares: 14 as WireScope,
+  circle: 15 as WireScope
+}
 const WIRE_STATES: Record<number, WeFlowLiteAggregateState> = { 1: 'running', 2: 'completed', 3: 'failed', 4: 'canceled' }
 const ALGORITHM_VERSION = 'alpha-aggregate-v1'
-const REQUEST_KEYS = new Set(['scope', 'conversationId', 'excludedConversationIds', 'fromUnixMs', 'toUnixMs', 'utcOffsetMinutes'])
+const REQUEST_KEYS = new Set(['scope', 'conversationId', 'conversationIds', 'excludedConversationIds', 'fromUnixMs', 'toUnixMs', 'utcOffsetMinutes'])
 const CONTROL = /[\x00-\x1f\x7f]/u
 const OPAQUE_ID = /^[A-Za-z0-9._-]{1,256}$/u
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,127}$/u
@@ -73,15 +111,31 @@ export function aggregateStartRequest(accountId: unknown, request: unknown): Sta
   const scope = value.scope as AggregateScope
   const excluded = excludedConversationIds(value.excludedConversationIds)
   let conversationId = ''
-  // Group and dual name one conversation and take no exclusions; private,
-  // annual and footprint cover every eligible private chat minus the user's
-  // exclusions (footprint also every group); mentions covers every group and takes neither.
-  if (scope === 'mentions' && excluded.length) throw new Error('ANALYSIS_OPTIONS_INVALID')
-  if (scope === 'group' || scope === 'dual') {
-    if (typeof value.conversationId !== 'string') throw new Error('ANALYSIS_OPTIONS_INVALID')
+  let targetIds: string[] = []
+  // Single-conversation scopes: group, dual, group_annual.
+  // Multi-conversation scope: circle (2..=5 distinct ids).
+  // No-exclusion scopes: mentions, groups_annual, moments.
+  // Exclusion-capable scopes: private, annual, footprint, media, ledger, worklife, chronicle, shares.
+  const noExclusion = scope === 'mentions' || scope === 'groups_annual' || scope === 'moments'
+  if (noExclusion && excluded.length) throw new Error('ANALYSIS_OPTIONS_INVALID')
+  if (scope === 'group' || scope === 'dual' || scope === 'group_annual') {
+    if (typeof value.conversationId !== 'string' || value.conversationIds !== undefined) throw new Error('ANALYSIS_OPTIONS_INVALID')
     conversationId = value.conversationId.trim()
     if (!conversationId || conversationId.length > MAX_ID_LENGTH || CONTROL.test(conversationId) || excluded.length) throw new Error('ANALYSIS_OPTIONS_INVALID')
-  } else if (value.conversationId !== undefined) throw new Error('ANALYSIS_OPTIONS_INVALID')
+  } else if (scope === 'circle') {
+    if (value.conversationId !== undefined || excluded.length || !Array.isArray(value.conversationIds)) throw new Error('ANALYSIS_OPTIONS_INVALID')
+    const seen = new Set<string>()
+    for (const item of value.conversationIds) {
+      if (typeof item !== 'string') throw new Error('ANALYSIS_OPTIONS_INVALID')
+      const trimmed = item.trim()
+      if (!trimmed || trimmed.length > MAX_ID_LENGTH || CONTROL.test(trimmed) || seen.has(trimmed)) throw new Error('ANALYSIS_OPTIONS_INVALID')
+      seen.add(trimmed)
+      targetIds.push(trimmed)
+    }
+    if (targetIds.length < MIN_CIRCLE_CONVERSATIONS || targetIds.length > MAX_CIRCLE_CONVERSATIONS) throw new Error('ANALYSIS_OPTIONS_INVALID')
+  } else if (value.conversationId !== undefined || value.conversationIds !== undefined) {
+    throw new Error('ANALYSIS_OPTIONS_INVALID')
+  }
   const from = unixMs(value.fromUnixMs)
   const to = unixMs(value.toUnixMs)
   if (from !== undefined && to !== undefined && from >= to) throw new Error('ANALYSIS_OPTIONS_INVALID')
@@ -93,6 +147,7 @@ export function aggregateStartRequest(accountId: unknown, request: unknown): Sta
     scope: WIRE_SCOPES[scope],
     conversationId,
     excludedConversationIds: excluded,
+    ...(targetIds.length ? { targetConversationIds: targetIds } : {}),
     ...(from !== undefined ? { fromUnixMs: BigInt(from) } : {}),
     ...(to !== undefined ? { toUnixMs: BigInt(to) } : {}),
     ...(offset !== undefined ? { utcOffsetMinutes: offset as number } : {})
@@ -106,8 +161,10 @@ export function aggregateStartRequest(accountId: unknown, request: unknown): Sta
  */
 export function aggregateRequestKey(accountId: unknown, request: unknown): { accountId: string; key: string } {
   const wire = aggregateStartRequest(accountId, request)
-  const key = JSON.stringify([wire.scope, wire.conversationId, [...wire.excludedConversationIds].sort(),
-    wire.fromUnixMs?.toString() ?? null, wire.toUnixMs?.toString() ?? null, wire.utcOffsetMinutes ?? 0])
+  const parts: unknown[] = [wire.scope, wire.conversationId, [...wire.excludedConversationIds].sort(),
+    wire.fromUnixMs?.toString() ?? null, wire.toUnixMs?.toString() ?? null, wire.utcOffsetMinutes ?? 0]
+  if (wire.targetConversationIds?.length) parts.push([...wire.targetConversationIds])
+  const key = JSON.stringify(parts)
   return { accountId: wire.accountId, key }
 }
 
@@ -171,14 +228,15 @@ function reportScope(value: unknown): AggregateScope {
   return invalid()
 }
 
-type AggregateResult = Pick<WeFlowLiteAggregateSnapshot, 'report' | 'annualReport' | 'dualReport' | 'mentionReport' | 'footprintReport'>
+type AggregateResult = Pick<WeFlowLiteAggregateSnapshot,
+  'report' | 'annualReport' | 'dualReport' | 'mentionReport' | 'footprintReport'
+  | 'groupAnnualReport' | 'groupsAnnualReport' | 'momentsReport' | 'mediaReport'
+  | 'ledgerReport' | 'workLifeReport' | 'chronicleReport' | 'sharesReport' | 'circleReport'
+>
 
 /**
- * Completed report JSON → the snapshot field its algorithm_version names:
- * alpha-aggregate-v1 → report, alpha-annual-v2 → annualReport, alpha-dual-v1 →
- * dualReport, alpha-mentions-v1 → mentionReport, alpha-footprint-v1 →
- * footprintReport. Any other version is
- * ANALYSIS_REPORT_INVALID.
+ * Completed report JSON → the snapshot field its algorithm_version names.
+ * Any other version is ANALYSIS_REPORT_INVALID.
  */
 export function aggregateResultFromWire(json: Uint8Array): AggregateResult {
   return aggregateResultFromReport(decodeReport(json))
@@ -193,9 +251,28 @@ export function aggregateResultFromReport(report: Record<string, unknown>): Aggr
     case DUAL_ALGORITHM_VERSION: return { dualReport: { ...dualReportFromWire(report), ...failureFields } }
     case MENTION_ALGORITHM_VERSION: return { mentionReport: { ...mentionReportFromWire(report), ...failureFields } }
     case FOOTPRINT_ALGORITHM_VERSION: return { footprintReport: { ...footprintReportFromWire(report), ...failureFields } }
+    case GROUP_ANNUAL_ALGORITHM_VERSION: return { groupAnnualReport: { ...groupAnnualReportFromWire(report), ...failureFields } }
+    case GROUPS_ANNUAL_ALGORITHM_VERSION: return { groupsAnnualReport: { ...groupsAnnualReportFromWire(report), ...failureFields } }
+    case MOMENTS_ALGORITHM_VERSION: return { momentsReport: { ...momentsReportFromWire(report), ...failureFields } }
+    case MEDIA_ALGORITHM_VERSION: return { mediaReport: { ...mediaReportFromWire(report), ...failureFields } }
+    case LEDGER_ALGORITHM_VERSION: return { ledgerReport: { ...ledgerReportFromWire(report), ...failureFields } }
+    case WORKLIFE_ALGORITHM_VERSION: return { workLifeReport: { ...workLifeReportFromWire(report), ...failureFields } }
+    case CHRONICLE_ALGORITHM_VERSION: return { chronicleReport: { ...chronicleReportFromWire(report), ...failureFields } }
+    case SHARES_ALGORITHM_VERSION: return { sharesReport: { ...sharesReportFromWire(report), ...failureFields } }
+    case CIRCLE_ALGORITHM_VERSION: return { circleReport: { ...circleReportFromWire(report), ...failureFields } }
     default: return invalid()
   }
 }
+
+const OVERVIEW_FAILURE_VERSIONS = new Set<unknown>([
+  GROUPS_ANNUAL_ALGORITHM_VERSION,
+  MEDIA_ALGORITHM_VERSION,
+  LEDGER_ALGORITHM_VERSION,
+  WORKLIFE_ALGORITHM_VERSION,
+  CHRONICLE_ALGORITHM_VERSION,
+  SHARES_ALGORITHM_VERSION,
+  CIRCLE_ALGORITHM_VERSION
+])
 
 function readFailureFields(report: Record<string, unknown>): { readFailureReasons?: AggregateReadFailure[] } {
   if (report.read_failure_reasons === undefined) return {}
@@ -208,7 +285,11 @@ function readFailureFields(report: Record<string, unknown>): { readFailureReason
   })
   const failed = report.algorithm_version === FOOTPRINT_ALGORITHM_VERSION
     ? count(object(report.private).conversations_failed) + count(object(report.mentions).conversations_failed)
-    : count(report.conversations_failed)
+    : OVERVIEW_FAILURE_VERSIONS.has(report.algorithm_version)
+      ? count(object(report.overview).conversations_failed)
+      : report.algorithm_version === MOMENTS_ALGORITHM_VERSION
+        ? 0
+        : count(report.conversations_failed)
   if (reasons.reduce((sum, row) => sum + row.count, 0) !== failed) return invalid()
   return reasons.length ? { readFailureReasons: reasons } : {}
 }

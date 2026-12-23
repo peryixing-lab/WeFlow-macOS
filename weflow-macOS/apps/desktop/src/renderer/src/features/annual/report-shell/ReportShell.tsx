@@ -2,6 +2,7 @@ import { MotionDialog } from '../../../components/ui/motion'
 import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type ReactNode, type SyntheticEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ImageDown, RefreshCcw, X } from 'lucide-react'
+import type { AnnualReportKind } from '../../../../../shared/aggregate-analysis'
 import { OverlaySuppressedContext } from '../../../components/ui/overlay/suppress'
 import { Select } from '../../../components/ui/select/Select'
 import { Tooltip } from '../../../components/ui/tooltip/Tooltip'
@@ -30,8 +31,8 @@ const prefersReducedMotion = () => window.matchMedia?.('(prefers-reduced-motion:
  * runs or failed. While images are exported every tooltip, menu and hint is suppressed, Esc
  * stops the export instead of closing, and each chapter shows its folio.
  */
-export function ReportShell({ kind, heading, title, period, years, counts, onPeriodChange, onClose, onRegenerate, regenerating, generatedAt, chapters, folderName, actions, status, children }: {
-  kind: 'annual' | 'dual'
+export function ReportShell({ kind, heading, title, period, years, counts, onPeriodChange, onClose, onRegenerate, regenerating, generatedAt, chapters, folderName, actions, status, hidePeriodSwitcher, children }: {
+  kind: AnnualReportKind
   /** The toolbar heading, e.g. "年度报告" or "与阿甲的双人报告". */
   heading: string
   /** The report's full title, e.g. "2025 年度报告": the folio of exported images and the dialog's name. */
@@ -50,6 +51,7 @@ export function ReportShell({ kind, heading, title, period, years, counts, onPer
   folderName: string
   actions?: ReactNode
   status?: ReactNode
+  hidePeriodSwitcher?: boolean
   children?: ReactNode
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -118,9 +120,11 @@ export function ReportShell({ kind, heading, title, period, years, counts, onPer
         <div className="report-toolbar">
           <div className="report-toolbar-heading">
             <TruncatedText as="h1" focusable className="report-toolbar-title" text={heading} />
-            <span className="report-toolbar-dot" aria-hidden="true">·</span>
-            <Select variant="quiet" size="lg" label="切换年份" value={periodValue(period)} options={options} disabled={exporting}
-              onChange={value => onPeriodChange(parsePeriod(value))} />
+            {!hidePeriodSwitcher && <>
+              <span className="report-toolbar-dot" aria-hidden="true">·</span>
+              <Select variant="quiet" size="lg" label="切换年份" value={periodValue(period)} options={options} disabled={exporting}
+                onChange={value => onPeriodChange(parsePeriod(value))} />
+            </>}
           </div>
           <div className="report-toolbar-actions">
             {!exporting && generated && <span className="report-generated" role="status">生成于 {generated}</span>}

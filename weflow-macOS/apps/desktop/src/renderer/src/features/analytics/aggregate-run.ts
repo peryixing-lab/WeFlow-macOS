@@ -1,6 +1,8 @@
 import type {
-  AggregateScope, WeFlowLiteAggregateReport, WeFlowLiteAggregateRequest, WeFlowLiteAggregateSnapshot, WeFlowLiteAggregateStarted, WeFlowLiteAnnualReportV2, WeFlowLiteDualReport, WeFlowLiteFootprintReport, WeFlowLiteMentionReport,
-  WeFlowLiteSavedAggregate
+  AggregateScope, WeFlowLiteAggregateReport, WeFlowLiteAggregateRequest, WeFlowLiteAggregateSnapshot, WeFlowLiteAggregateStarted, WeFlowLiteAnnualReportV2,
+  WeFlowLiteChronicleReport, WeFlowLiteCircleReport, WeFlowLiteDualReport, WeFlowLiteFootprintReport, WeFlowLiteGroupAnnualReport,
+  WeFlowLiteGroupsAnnualReport, WeFlowLiteLedgerReport, WeFlowLiteMediaReport, WeFlowLiteMentionReport, WeFlowLiteMomentsReport,
+  WeFlowLiteSavedAggregate, WeFlowLiteSharesReport, WeFlowLiteWorkLifeReport
 } from '../../../../shared/aggregate-analysis.ts'
 import { detailFailureCode } from '../../detail-workflow.ts'
 
@@ -12,17 +14,46 @@ export type AggregateApi = {
   saved?(accountId: string, request: WeFlowLiteAggregateRequest): Promise<WeFlowLiteSavedAggregate | null>
 }
 
-/** What a completed run of each scope carries: 年度报告, 双人报告 and 我的足迹 have their own results. */
-export type AggregateResult<S extends AggregateScope> = S extends 'annual' ? WeFlowLiteAnnualReportV2 : S extends 'dual' ? WeFlowLiteDualReport
-  : S extends 'mentions' ? WeFlowLiteMentionReport : S extends 'footprint' ? WeFlowLiteFootprintReport : WeFlowLiteAggregateReport
+/** What a completed run of each scope carries. */
+export type AggregateResult<S extends AggregateScope> =
+  S extends 'annual' ? WeFlowLiteAnnualReportV2
+  : S extends 'dual' ? WeFlowLiteDualReport
+  : S extends 'mentions' ? WeFlowLiteMentionReport
+  : S extends 'footprint' ? WeFlowLiteFootprintReport
+  : S extends 'group_annual' ? WeFlowLiteGroupAnnualReport
+  : S extends 'groups_annual' ? WeFlowLiteGroupsAnnualReport
+  : S extends 'moments' ? WeFlowLiteMomentsReport
+  : S extends 'media' ? WeFlowLiteMediaReport
+  : S extends 'ledger' ? WeFlowLiteLedgerReport
+  : S extends 'worklife' ? WeFlowLiteWorkLifeReport
+  : S extends 'chronicle' ? WeFlowLiteChronicleReport
+  : S extends 'shares' ? WeFlowLiteSharesReport
+  : S extends 'circle' ? WeFlowLiteCircleReport
+  : WeFlowLiteAggregateReport
 
 /** A result and when the run that produced it finished (an earlier session's, when it was kept). */
 export type AggregateEntry<S extends AggregateScope> = { result: AggregateResult<S>; analyzedAt: number }
 
 /** The result a completed snapshot carries for its scope; a missing one is a malformed report. */
-export function completedResult<S extends AggregateScope>(scope: S, snapshot: Pick<WeFlowLiteAggregateSnapshot, 'report' | 'annualReport' | 'dualReport' | 'mentionReport' | 'footprintReport'>): AggregateResult<S> {
-  const result = scope === 'annual' ? snapshot.annualReport : scope === 'dual' ? snapshot.dualReport : scope === 'mentions' ? snapshot.mentionReport
-    : scope === 'footprint' ? snapshot.footprintReport : snapshot.report
+export function completedResult<S extends AggregateScope>(scope: S, snapshot: Pick<WeFlowLiteAggregateSnapshot,
+  'report' | 'annualReport' | 'dualReport' | 'mentionReport' | 'footprintReport'
+  | 'groupAnnualReport' | 'groupsAnnualReport' | 'momentsReport' | 'mediaReport'
+  | 'ledgerReport' | 'workLifeReport' | 'chronicleReport' | 'sharesReport' | 'circleReport'
+>): AggregateResult<S> {
+  const result = scope === 'annual' ? snapshot.annualReport
+    : scope === 'dual' ? snapshot.dualReport
+    : scope === 'mentions' ? snapshot.mentionReport
+    : scope === 'footprint' ? snapshot.footprintReport
+    : scope === 'group_annual' ? snapshot.groupAnnualReport
+    : scope === 'groups_annual' ? snapshot.groupsAnnualReport
+    : scope === 'moments' ? snapshot.momentsReport
+    : scope === 'media' ? snapshot.mediaReport
+    : scope === 'ledger' ? snapshot.ledgerReport
+    : scope === 'worklife' ? snapshot.workLifeReport
+    : scope === 'chronicle' ? snapshot.chronicleReport
+    : scope === 'shares' ? snapshot.sharesReport
+    : scope === 'circle' ? snapshot.circleReport
+    : snapshot.report
   if (!result) throw new Error('AGGREGATE_REPORT_INVALID')
   return result as AggregateResult<S>
 }

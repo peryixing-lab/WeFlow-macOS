@@ -375,14 +375,32 @@ test('live compiled macOS Rust engine passes full Protobuf wire validation acros
   await revealChatExportDirectory(artifactDir, runRec.runId, { check: async () => {}, reveal: p => { revealedPath = p } })
   assert.equal(revealedPath, join(artifactDir, runRec.runId))
 
-  // 6. Aggregate analysis across ALL 6 scopes validated through the real wire mappers
+  // 6. Aggregate analysis across ALL 15 scopes validated through the real wire mappers
+  const y2024From = Date.UTC(2024, 0, 1) - 480 * 60_000
+  const y2024To = Date.UTC(2025, 0, 1) - 480 * 60_000
   const cases: Array<{ options: Record<string, unknown>; check: (s: ReturnType<typeof aggregateSnapshotFromWire>) => void }> = [
     { options: { scope: 'private', utcOffsetMinutes: 480 }, check: s => assert.equal(s.report?.totalMessages, 3) },
     { options: { scope: 'group', conversationId: '12345@chatroom', utcOffsetMinutes: 480 }, check: s => assert.equal(s.report?.scope, 'group') },
     { options: { scope: 'annual', utcOffsetMinutes: 480 }, check: s => assert.equal(s.annualReport?.moments?.posts, 1) },
     { options: { scope: 'dual', conversationId: 'wxid_alice', utcOffsetMinutes: 480 }, check: s => assert.equal(s.dualReport?.totals.messages, 3) },
     { options: { scope: 'mentions', utcOffsetMinutes: 480 }, check: s => assert.equal(s.mentionReport?.mentionAllTotal, 1) },
-    { options: { scope: 'footprint', utcOffsetMinutes: 480 }, check: s => assert.equal(s.footprintReport?.mentions.mentionAllTotal, 1) }
+    { options: { scope: 'footprint', utcOffsetMinutes: 480 }, check: s => assert.equal(s.footprintReport?.mentions.mentionAllTotal, 1) },
+    { options: { scope: 'group_annual', conversationId: '12345@chatroom', utcOffsetMinutes: 480 }, check: s => assert.equal(s.groupAnnualReport?.conversationId, '12345@chatroom') },
+    {
+      options: { scope: 'group_annual', conversationId: '12345@chatroom', fromUnixMs: y2024From, toUnixMs: y2024To, utcOffsetMinutes: 480 },
+      check: s => {
+        assert.equal(s.groupAnnualReport?.year, 2024)
+        assert.equal(s.groupAnnualReport?.monthly.length, 12)
+      }
+    },
+    { options: { scope: 'groups_annual', utcOffsetMinutes: 480 }, check: s => assert.ok((s.groupsAnnualReport?.overview.groupsAnalyzed ?? 0) >= 1) },
+    { options: { scope: 'moments', utcOffsetMinutes: 480 }, check: s => { assert.equal(s.momentsReport?.status, 'ok'); assert.equal(s.momentsReport?.overview.totalPosts, 1) } },
+    { options: { scope: 'media', utcOffsetMinutes: 480 }, check: s => assert.ok((s.mediaReport?.overview.conversationsAnalyzed ?? 0) >= 1) },
+    { options: { scope: 'ledger', utcOffsetMinutes: 480 }, check: s => assert.ok((s.ledgerReport?.overview.conversationsAnalyzed ?? 0) >= 1) },
+    { options: { scope: 'worklife', utcOffsetMinutes: 480 }, check: s => assert.ok((s.workLifeReport?.overview.conversationsAnalyzed ?? 0) >= 1) },
+    { options: { scope: 'chronicle', utcOffsetMinutes: 480 }, check: s => assert.ok((s.chronicleReport?.overview.totalMessages ?? 0) >= 3) },
+    { options: { scope: 'shares', utcOffsetMinutes: 480 }, check: s => assert.ok((s.sharesReport?.overview.conversationsAnalyzed ?? 0) >= 1) },
+    { options: { scope: 'circle', conversationIds: ['wxid_alice', 'wxid_bob'], utcOffsetMinutes: 480 }, check: s => assert.equal(s.circleReport?.members.length, 2) }
   ]
   for (const c of cases) {
     const startReq = aggregateStartRequest(accountId, c.options)

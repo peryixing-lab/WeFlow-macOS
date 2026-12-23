@@ -1,4 +1,4 @@
-import type { WeFlowLiteAnnualReportV2 } from '../shared/aggregate-analysis.ts'
+import type { AnnualMediaSummary, AnnualSharesSummary, WeFlowLiteAnnualReportV2 } from '../shared/aggregate-analysis.ts'
 import {
   MAX_DISPLAY_NAME, MAX_MONTHS, MAX_YEARS, boolean, categories, codePoints, count, dateRun, date, friend, heatmap, id,
   invalid, list, month, monthSeries, nullable, nullableMs, object, positive, ratio, replyMs, replyStats, reportPeriod, text, yearSeries
@@ -10,6 +10,75 @@ const MAX_PHRASES = 32
 const MAX_PHRASE_CHARS = 200
 const MAX_MOMENT_RANKED = 10
 const MAX_POST_TYPES = 256
+const MAX_DATA_URI_LEN = 1_200_000
+const SAFE_IMAGE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/u
+
+const safePreviewDataUri = (value: unknown): string | null => nullable(value, raw => {
+  if (typeof raw !== 'string' || raw.length > MAX_DATA_URI_LEN || !SAFE_IMAGE_DATA_URI.test(raw)) return invalid()
+  return raw
+})
+
+function mediaSummary(value: unknown): AnnualMediaSummary | null {
+  return nullable(value, raw => {
+    const item = object(raw)
+    return {
+      totalMedia: count(item.total_media),
+      images: count(item.images),
+      voices: count(item.voices),
+      videos: count(item.videos),
+      emojis: count(item.emojis),
+      calls: count(item.calls),
+      voiceDurationMs: count(item.voice_duration_ms),
+      distinctEmojis: count(item.distinct_emojis),
+      topEmojis: list(item.top_emojis, 4).map(entry => {
+        const emo = object(entry)
+        return {
+          md5: text(emo.md5, 64),
+          count: positive(emo.count),
+          sent: count(emo.sent),
+          received: count(emo.received),
+          previewDataUri: safePreviewDataUri(emo.preview_data_uri)
+        }
+      }),
+      topEmojiFriend: nullable(item.top_emoji_friend, f => {
+        const row = object(f)
+        return { ...friend(row), count: positive(row.count) }
+      })
+    }
+  })
+}
+
+function sharesSummary(value: unknown): AnnualSharesSummary | null {
+  return nullable(value, raw => {
+    const item = object(raw)
+    return {
+      totalShares: count(item.total_shares),
+      linksCount: count(item.links_count),
+      miniProgramsCount: count(item.mini_programs_count),
+      locationsCount: count(item.locations_count),
+      patsCount: count(item.pats_count),
+      patsSent: count(item.pats_sent),
+      patsReceived: count(item.pats_received),
+      distinctPlaces: count(item.distinct_places),
+      topPlatforms: list(item.top_platforms, 4).map(entry => {
+        const p = object(entry)
+        return { platform: text(p.platform, 64), domain: text(p.domain, 160), count: positive(p.count) }
+      }),
+      topApps: list(item.top_apps, 3).map(entry => {
+        const a = object(entry)
+        return { name: text(a.name, 160), count: positive(a.count) }
+      }),
+      topPlaces: list(item.top_places, 3).map(entry => {
+        const p = object(entry)
+        return { label: text(p.label, 200), count: positive(p.count) }
+      }),
+      topPatFriend: nullable(item.top_pat_friend, f => {
+        const row = object(f)
+        return { ...friend(row), count: positive(row.count) }
+      })
+    }
+  })
+}
 
 const ranked = (value: unknown) => list(value, MAX_MOMENT_RANKED).map(raw => {
   const item = object(raw)
@@ -142,6 +211,8 @@ export function annualReportFromWire(report: Record<string, unknown>): WeFlowLit
       const item = object(raw)
       return { text: codePoints(item.text, MAX_PHRASE_CHARS, 1), count: positive(item.count) }
     }),
-    moments: moments(report.moments)
+    moments: moments(report.moments),
+    ...(report.media_summary !== undefined ? { mediaSummary: mediaSummary(report.media_summary) } : {}),
+    ...(report.shares_summary !== undefined ? { sharesSummary: sharesSummary(report.shares_summary) } : {})
   }
 }

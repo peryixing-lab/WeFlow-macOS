@@ -953,7 +953,7 @@ export class EngineClient {
 
   async startAggregateAnalysis(accountId: unknown, request: unknown, deadline = reportExportDeadline()): Promise<WeFlowLiteAggregateStarted> {
     const wire = aggregateStartRequest(accountId, request)
-    if (![1, 3, 4].includes(wire.scope)) throw new Error('AGGREGATE_SCOPE_UNSUPPORTED')
+    if (wire.scope < 1 || wire.scope > 15) throw new Error('AGGREGATE_SCOPE_UNSUPPORTED')
     await this.start()
     // Start only lists the scope and checks eligibility; each Watch then
     // aggregates one bounded batch, so chat requests interleave between frames.

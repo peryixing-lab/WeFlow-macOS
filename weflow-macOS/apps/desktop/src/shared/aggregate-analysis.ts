@@ -1,4 +1,18 @@
 import type { AggregateReadFailure } from './aggregate-read-failures.ts'
+import type {
+  ExtraAnnualReportScope,
+  WeFlowLiteChronicleReport,
+  WeFlowLiteCircleReport,
+  WeFlowLiteGroupAnnualReport,
+  WeFlowLiteGroupsAnnualReport,
+  WeFlowLiteLedgerReport,
+  WeFlowLiteMediaReport,
+  WeFlowLiteMomentsReport,
+  WeFlowLiteSharesReport,
+  WeFlowLiteWorkLifeReport
+} from './annual-reports.ts'
+
+export * from './annual-reports.ts'
 
 /** Shared with the owner/Engine enumeration bound; report bytes remain bounded. */
 export const MAX_ANALYTICS_CONVERSATIONS = 1_000_000
@@ -16,13 +30,15 @@ export const MAX_ANALYTICS_CONVERSATIONS = 1_000_000
  * every group's messages that @ the account, 'footprint' 我的足迹 v2: private
  * sessions plus every group's @-mentions in one run.
  */
-export type AggregateScope = 'private' | 'group' | 'annual' | 'dual' | 'mentions' | 'footprint'
+export type AggregateScope = 'private' | 'group' | 'annual' | 'dual' | 'mentions' | 'footprint' | ExtraAnnualReportScope
 
 export type WeFlowLiteAggregateRequest = {
   scope: AggregateScope
-  /** Group scope: the group conversation id; dual scope: the private chat id. */
+  /** Group, dual and group_annual scopes: the conversation id. */
   conversationId?: string
-  /** Private, annual and footprint scopes only: user-chosen exclusions (at most MAX_ANALYTICS_EXCLUDED_CONVERSATIONS). */
+  /** Circle scope only: 2..=5 private chat conversation ids. */
+  conversationIds?: readonly string[]
+  /** Private, annual, footprint, media, ledger, worklife, chronicle and shares scopes: user-chosen exclusions. */
   excludedConversationIds?: readonly string[]
   /** Inclusive lower bound on message time. */
   fromUnixMs?: number
@@ -56,12 +72,25 @@ export type WeFlowLiteAggregateSnapshot = {
   mentionReport?: WeFlowLiteMentionReport
   /** Completed footprint scope only. */
   footprintReport?: WeFlowLiteFootprintReport
+  groupAnnualReport?: WeFlowLiteGroupAnnualReport
+  groupsAnnualReport?: WeFlowLiteGroupsAnnualReport
+  momentsReport?: WeFlowLiteMomentsReport
+  mediaReport?: WeFlowLiteMediaReport
+  ledgerReport?: WeFlowLiteLedgerReport
+  workLifeReport?: WeFlowLiteWorkLifeReport
+  chronicleReport?: WeFlowLiteChronicleReport
+  sharesReport?: WeFlowLiteSharesReport
+  circleReport?: WeFlowLiteCircleReport
   /** Present only when state is 'failed'. */
   errorCode?: string
 }
 
 /** The kept result of an earlier completed run: its scope's report, and when that run finished. */
-export type WeFlowLiteSavedAggregate = Pick<WeFlowLiteAggregateSnapshot, 'report' | 'annualReport' | 'dualReport' | 'mentionReport' | 'footprintReport'> & {
+export type WeFlowLiteSavedAggregate = Pick<WeFlowLiteAggregateSnapshot,
+  'report' | 'annualReport' | 'dualReport' | 'mentionReport' | 'footprintReport'
+  | 'groupAnnualReport' | 'groupsAnnualReport' | 'momentsReport' | 'mediaReport'
+  | 'ledgerReport' | 'workLifeReport' | 'chronicleReport' | 'sharesReport' | 'circleReport'
+> & {
   analyzedAtUnixMs: number
 }
 
@@ -286,6 +315,34 @@ export type ReportHeatmap = {
 
 export type ReplyStats = { count: number; averageMs: number; fastestMs: number }
 
+export type AnnualMediaSummary = {
+  totalMedia: number
+  images: number
+  voices: number
+  videos: number
+  emojis: number
+  calls: number
+  voiceDurationMs: number
+  distinctEmojis: number
+  topEmojis: Array<{ md5: string; count: number; sent: number; received: number; previewDataUri: string | null }>
+  topEmojiFriend: (ReportFriend & { count: number }) | null
+}
+
+export type AnnualSharesSummary = {
+  totalShares: number
+  linksCount: number
+  miniProgramsCount: number
+  locationsCount: number
+  patsCount: number
+  patsSent: number
+  patsReceived: number
+  distinctPlaces: number
+  topPlatforms: Array<{ platform: string; domain: string; count: number }>
+  topApps: Array<{ name: string; count: number }>
+  topPlaces: Array<{ label: string; count: number }>
+  topPatFriend: (ReportFriend & { count: number }) | null
+}
+
 /** 年度报告 (contract §7, alpha-annual-v2): every eligible private chat in one year or 全部时间. */
 export type WeFlowLiteAnnualReportV2 = {
   readFailureReasons?: readonly AggregateReadFailure[]
@@ -355,6 +412,10 @@ export type WeFlowLiteAnnualReportV2 = {
     likesGiven: number
     topLikedAuthors: Array<{ username: string; count: number }>
   } | null
+  /** Optional summary of 表情包与多媒体 for the annual report overview slide. */
+  mediaSummary?: AnnualMediaSummary | null
+  /** Optional summary of 分享与兴趣足迹 for the annual report overview slide. */
+  sharesSummary?: AnnualSharesSummary | null
 }
 
 export type ReportFirstChat = {

@@ -6,8 +6,11 @@ use std::process::{Command, Stdio};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use aes::Aes128;
+use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use md5::{Digest, Md5};
 use walkdir::WalkDir;
+
+use crate::wcdb::{AccountDbLayout, EmojiXmlMeta, NonStoreEmoticonEntry, StoreEmoticonEntry};
 
 use crate::protocol::alpha::engine::v1::{
     ClearImageKeyRequest, ClearImageKeyResponse, ConfigureImageKeyRequest,
@@ -853,6 +856,803 @@ pub fn decrypt_emoticon_store_bundle(raw: &[u8], keys: &[[u8; 16]]) -> Option<Ve
         }
     }
     None
+}
+
+const MAX_PREVIEW_BYTES: usize = 768 * 1024;
+const MAX_RAW_EMOTICON_BYTES: usize = 10 * 1024 * 1024;
+const MAX_EMOJI_CDN_URL_LEN: usize = 2048;
+const MAX_EMOJI_CDN_ATTEMPTS: usize = 5;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EmojiResolveHint {
+    pub alt_md5s: Vec<String>,
+    pub conv_md5s: Vec<String>,
+    pub aes_keys: Vec<String>,
+    pub plain_urls: Vec<String>,
+    pub encrypted_urls: Vec<String>,
+}
+
+impl EmojiResolveHint {
+    pub(crate) fn push_alt_md5(&mut self, md5: &str) {
+        let norm = md5.trim().to_ascii_lowercase();
+        if norm.len() == 32
+            && norm.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.alt_md5s.len() < 6
+            && !self.alt_md5s.iter().any(|x| x == &norm)
+        {
+            self.alt_md5s.push(norm);
+        }
+    }
+
+    pub(crate) fn push_conv_md5(&mut self, conv_md5: String) {
+        let norm = conv_md5.trim().to_ascii_lowercase();
+        if norm.len() == 32
+            && norm.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.conv_md5s.len() < 3
+            && !self.conv_md5s.iter().any(|x| x == &norm)
+        {
+            self.conv_md5s.push(norm);
+        }
+    }
+
+    fn push_unique_capped(dst: &mut Vec<String>, val: &Option<String>, cap: usize) {
+        if let Some(s) = val.as_deref() {
+            let t = s.trim();
+            if !t.is_empty() && dst.len() < cap && !dst.iter().any(|x| x == t) {
+                dst.push(t.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn merge_xml_meta(&mut self, meta: &EmojiXmlMeta) {
+        if let Some(ext) = meta.extern_md5.as_deref() {
+            self.push_alt_md5(ext);
+        }
+        Self::push_unique_capped(&mut self.aes_keys, &meta.aes_key, 4);
+        Self::push_unique_capped(&mut self.plain_urls, &meta.cdn_url, 4);
+        Self::push_unique_capped(&mut self.plain_urls, &meta.thumb_url, 4);
+        Self::push_unique_capped(&mut self.plain_urls, &meta.tp_url, 4);
+        Self::push_unique_capped(&mut self.encrypted_urls, &meta.encrypt_url, 4);
+        Self::push_unique_capped(&mut self.encrypted_urls, &meta.extern_url, 4);
+    }
+
+    pub(crate) fn needs_xml_meta(&self) -> bool {
+        (self.plain_urls.is_empty() && self.encrypted_urls.is_empty()) || self.aes_keys.is_empty()
+    }
+}
+
+fn parse_emoji_aes_key_16(raw: &str) -> Option<[u8; 16]> {
+    let t = raw.trim();
+    if t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let decoded = hex::decode(t).ok()?;
+        if decoded.len() == 16 {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&decoded);
+            return Some(arr);
+        }
+    } else if t.len() == 16 && t.is_ascii() {
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(t.as_bytes());
+        return Some(arr);
+    }
+    None
+}
+
+pub(crate) fn is_allowed_emoji_cdn_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > MAX_EMOJI_CDN_URL_LEN {
+        return false;
+    }
+    if s.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let rest = if s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://") {
+        &s[8..]
+    } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://") {
+        &s[7..]
+    } else {
+        return false;
+    };
+    let auth_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+        || authority.contains(':')
+    {
+        return false;
+    }
+    let host = authority
+        .strip_suffix('.')
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+    if host.is_empty() || host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        "qpic.cn",
+        "tc.qq.com",
+        "weixin.qq.com",
+        "qlogo.cn",
+        "gtimg.cn",
+        "wx.qq.com",
+    ];
+    ALLOWED_SUFFIXES.iter().any(|suffix| {
+        host == *suffix
+            || (host.len() > suffix.len()
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+    })
+}
+
+fn fetch_allowed_emoji_cdn_bytes(url: &str) -> Option<Vec<u8>> {
+    if !is_allowed_emoji_cdn_url(url) || std::env::var_os("WEFLOW_DISABLE_EMOJI_CDN").is_some() {
+        return None;
+    }
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--location",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "3",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "6",
+            "--max-filesize",
+            "10485760",
+            "-A",
+            "MicroMessenger Client",
+            "--",
+            url.trim(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success()
+        || output.stdout.is_empty()
+        || output.stdout.len() > MAX_RAW_EMOTICON_BYTES
+    {
+        return None;
+    }
+    Some(output.stdout)
+}
+
+fn is_ignored_emoticon_filename(fname_lower: &str) -> bool {
+    fname_lower.ends_with(".icon")
+        || fname_lower.ends_with(".db")
+        || fname_lower.ends_with("-wal")
+        || fname_lower.ends_with("-shm")
+        || fname_lower.ends_with(".plist")
+        || fname_lower.ends_with(".json")
+        || fname_lower.ends_with(".txt")
+        || fname_lower.ends_with(".log")
+}
+
+fn extract_emoticon_md5s_from_filename(fname_lower: &str) -> Vec<String> {
+    if is_ignored_emoticon_filename(fname_lower) || fname_lower.len() < 32 {
+        return Vec::new();
+    }
+    let bytes = fname_lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_hexdigit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if i - start == 32 {
+            let md5 = &fname_lower[start..i];
+            if !out.iter().any(|x| x == md5) {
+                out.push(md5.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn is_thumb_emoticon_filename(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    fname.contains("thumb") || fname.contains("_t.") || fname.ends_with("_t")
+}
+
+fn push_unique_emoticon_file(
+    dst: &mut HashMap<String, Vec<PathBuf>>,
+    seen_pairs: &mut HashSet<(String, PathBuf)>,
+    md5: String,
+    path: PathBuf,
+) {
+    if seen_pairs.insert((md5.clone(), path.clone())) {
+        dst.entry(md5).or_default().push(path);
+    }
+}
+
+fn collect_emoticon_preview_files(
+    dir: &Path,
+    out: &mut HashMap<String, Vec<PathBuf>>,
+    seen_pairs: &mut HashSet<(String, PathBuf)>,
+) {
+    if !dir.is_dir() {
+        return;
+    }
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for entry in WalkDir::new(dir)
+        .max_depth(5)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let path = entry.path().to_path_buf();
+        for md5 in extract_emoticon_md5s_from_filename(&fname) {
+            found.push((md5, path.clone()));
+        }
+    }
+    found.sort_by_key(|(_, p)| is_thumb_emoticon_filename(p));
+    for (md5, path) in found {
+        push_unique_emoticon_file(out, seen_pairs, md5, path);
+    }
+}
+
+fn collect_cache_emoticon_preview_files(
+    cache_dir: &Path,
+    out: &mut HashMap<String, Vec<PathBuf>>,
+    seen_pairs: &mut HashSet<(String, PathBuf)>,
+) {
+    if !cache_dir.is_dir() {
+        return;
+    }
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for entry in WalkDir::new(cache_dir)
+        .max_depth(5)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path.strip_prefix(cache_dir).unwrap_or(path);
+        let Some(parent) = rel.parent() else {
+            continue;
+        };
+        let parent_lower = parent.to_string_lossy().to_ascii_lowercase();
+        if !parent_lower.contains("emoticon")
+            && !parent_lower.contains("emoji")
+            && !parent_lower.contains("thumb")
+        {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let buf = path.to_path_buf();
+        for md5 in extract_emoticon_md5s_from_filename(&fname) {
+            found.push((md5, buf.clone()));
+        }
+    }
+    found.sort_by_key(|(_, p)| is_thumb_emoticon_filename(p));
+    for (md5, path) in found {
+        push_unique_emoticon_file(out, seen_pairs, md5, path);
+    }
+}
+
+fn probe_attach_dirs_for_md5s(
+    account_dir: &Path,
+    conv_md5s: &[String],
+    md5s: &[String],
+) -> Vec<PathBuf> {
+    if conv_md5s.is_empty() || md5s.is_empty() {
+        return Vec::new();
+    }
+    let wanted: HashSet<&str> = md5s.iter().map(|s| s.as_str()).collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for conv_md5 in conv_md5s {
+        for base in [
+            account_dir.join("msg/attach").join(conv_md5),
+            account_dir.join("FileStorage/MsgAttach").join(conv_md5),
+        ] {
+            if !base.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(&base)
+                .max_depth(3)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if extract_emoticon_md5s_from_filename(&fname)
+                    .iter()
+                    .any(|m| wanted.contains(m.as_str()))
+                {
+                    let buf = entry.path().to_path_buf();
+                    if seen.insert(buf.clone()) {
+                        out.push(buf);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|p| is_thumb_emoticon_filename(p));
+    out
+}
+
+fn resize_image_to_preview_png(
+    bytes: &[u8],
+    ext: &str,
+    ffmpeg_path: Option<&Path>,
+) -> Option<(Vec<u8>, &'static str)> {
+    if let Some(ffmpeg) = ffmpeg_path {
+        if let Some(out) = run_ffmpeg_pipe(
+            ffmpeg,
+            &[
+                "-v",
+                "error",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=160:160:force_original_aspect_ratio=decrease",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ],
+            bytes,
+        ) {
+            if out.len() <= MAX_PREVIEW_BYTES {
+                if let Some((_, mime)) = detect_raster_format(&out) {
+                    return Some((out, mime));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let safe_ext = if ext.bytes().all(|b| b.is_ascii_alphanumeric()) && !ext.is_empty() {
+            ext
+        } else {
+            "img"
+        };
+        let in_path = std::env::temp_dir().join(format!("weflow-emo-{pid}-{nanos}.{safe_ext}"));
+        let out_path = std::env::temp_dir().join(format!("weflow-emo-{pid}-{nanos}.png"));
+        let res = (|| -> Option<(Vec<u8>, &'static str)> {
+            fs::write(&in_path, bytes).ok()?;
+            let status = Command::new("/usr/bin/sips")
+                .args(["-Z", "160", "-s", "format", "png"])
+                .arg(&in_path)
+                .arg("--out")
+                .arg(&out_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()?;
+            if !status.success() {
+                return None;
+            }
+            let out = fs::read(&out_path).ok()?;
+            if out.len() > MAX_PREVIEW_BYTES {
+                return None;
+            }
+            let (_, mime) = detect_raster_format(&out)?;
+            Some((out, mime))
+        })();
+        let _ = fs::remove_file(&in_path);
+        let _ = fs::remove_file(&out_path);
+        if res.is_some() {
+            return res;
+        }
+    }
+    None
+}
+
+pub(crate) struct EmoticonPreviewResolver {
+    store_index: HashMap<String, StoreEmoticonEntry>,
+    non_store_index: HashMap<String, NonStoreEmoticonEntry>,
+    hardlinks: HashMap<String, PathBuf>,
+    emoticon_files: HashMap<String, Vec<PathBuf>>,
+    emo_keys: Vec<[u8; 16]>,
+    store_bundles: HashMap<String, Option<Vec<u8>>>,
+    account_dir: PathBuf,
+    ffmpeg_path: Option<PathBuf>,
+    image_xor_key: Option<u8>,
+    image_aes_key: Option<Vec<u8>>,
+}
+
+impl EmoticonPreviewResolver {
+    pub(crate) fn new(
+        acc: &crate::vault::StoredAccount,
+        layout: &AccountDbLayout,
+        snap_dir: Option<&Path>,
+    ) -> Self {
+        let store_index = crate::wcdb::read_store_emoticon_index(
+            layout,
+            acc.database_key_hex.as_deref(),
+            &acc.per_db_keys,
+            snap_dir,
+        );
+        let non_store_index = crate::wcdb::read_non_store_emoticon_index(
+            layout,
+            acc.database_key_hex.as_deref(),
+            &acc.per_db_keys,
+            snap_dir,
+        );
+        let hardlinks = crate::wcdb::read_hardlink_index(
+            layout,
+            acc.database_key_hex.as_deref(),
+            &acc.per_db_keys,
+            snap_dir,
+        );
+        let subject_hint = if acc.subject_id.trim().is_empty() {
+            None
+        } else {
+            Some(acc.subject_id.as_str())
+        };
+        let emo_keys = derive_emoticon_aes_key_candidates(&layout.account_dir, subject_hint);
+
+        let mut emoticon_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut seen_pairs: HashSet<(String, PathBuf)> = HashSet::new();
+        let biz_emo = layout.account_dir.join("business/emoticon");
+        // 1. Persist
+        collect_emoticon_preview_files(
+            &biz_emo.join("Persist"),
+            &mut emoticon_files,
+            &mut seen_pairs,
+        );
+        // 2. All cache/ subdirs mentioning emoticon, emoji, or thumb
+        collect_cache_emoticon_preview_files(
+            &layout.account_dir.join("cache"),
+            &mut emoticon_files,
+            &mut seen_pairs,
+        );
+        // 3. Any other subdirs/files under business/emoticon (Cache, Download, NonStore, Temp, etc.)
+        if let Ok(entries) = fs::read_dir(&biz_emo) {
+            let mut others: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            others.sort();
+            for p in others {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(
+                    name.as_str(),
+                    "persist" | "persiststore" | "thumbstore" | "thumb"
+                ) {
+                    continue;
+                }
+                if p.is_dir() {
+                    collect_emoticon_preview_files(&p, &mut emoticon_files, &mut seen_pairs);
+                } else if p.is_file() {
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    for md5 in extract_emoticon_md5s_from_filename(&fname) {
+                        push_unique_emoticon_file(&mut emoticon_files, &mut seen_pairs, md5, p.clone());
+                    }
+                }
+            }
+        }
+        // 4. Thumb, 5. msg/emoticon, 6. emoticon
+        collect_emoticon_preview_files(
+            &biz_emo.join("Thumb"),
+            &mut emoticon_files,
+            &mut seen_pairs,
+        );
+        collect_emoticon_preview_files(
+            &layout.account_dir.join("msg/emoticon"),
+            &mut emoticon_files,
+            &mut seen_pairs,
+        );
+        collect_emoticon_preview_files(
+            &layout.account_dir.join("emoticon"),
+            &mut emoticon_files,
+            &mut seen_pairs,
+        );
+
+        Self {
+            store_index,
+            non_store_index,
+            hardlinks,
+            emoticon_files,
+            emo_keys,
+            store_bundles: HashMap::new(),
+            account_dir: layout.account_dir.clone(),
+            ffmpeg_path: crate::vault::detect_ffmpeg(),
+            image_xor_key: acc.image_xor_key,
+            image_aes_key: acc.image_aes_key.clone(),
+        }
+    }
+
+    fn load_store_bundle(&mut self, sub: &str, pkg_md5: &str) -> Option<&[u8]> {
+        if pkg_md5.len() < 2 {
+            return None;
+        }
+        let cache_key = format!("{sub}:{pkg_md5}");
+        if !self.store_bundles.contains_key(&cache_key) {
+            let path = self
+                .account_dir
+                .join("business")
+                .join("emoticon")
+                .join(sub)
+                .join(&pkg_md5[..2])
+                .join(pkg_md5);
+            let decrypted = fs::read(&path)
+                .ok()
+                .filter(|raw| raw.len() <= MAX_RAW_EMOTICON_BYTES * 2)
+                .and_then(|raw| decrypt_emoticon_store_bundle(&raw, &self.emo_keys));
+            self.store_bundles.insert(cache_key.clone(), decrypted);
+        }
+        self.store_bundles.get(&cache_key)?.as_deref()
+    }
+
+    fn decrypt_with_extra_aes_keys(raw: &[u8], extra_aes_keys: &[[u8; 16]]) -> Option<DecryptedImage> {
+        if raw.len() < 16 || raw.len() % 16 != 0 {
+            return None;
+        }
+        let zero_iv = [0u8; 16];
+        for key in extra_aes_keys {
+            for iv in [key, &zero_iv] {
+                if let Ok(dec) = aes_128_cbc_decrypt(raw, key, iv) {
+                    if let Some((ext, mime)) = detect_decrypted_media_format(&dec) {
+                        return Some(DecryptedImage { bytes: dec, ext, mime });
+                    }
+                }
+            }
+            for require_pkcs7 in [true, false] {
+                if let Ok(dec) = aes_128_ecb_decrypt(raw, key, require_pkcs7) {
+                    if let Some((ext, mime)) = detect_decrypted_media_format(&dec) {
+                        return Some(DecryptedImage { bytes: dec, ext, mime });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn decode_payload_to_uri(&self, raw: &[u8], extra_aes_keys: &[[u8; 16]]) -> Option<String> {
+        if raw.is_empty() || raw.len() > MAX_RAW_EMOTICON_BYTES {
+            return None;
+        }
+        let mut dec = decrypt_emoticon_bytes(raw, &self.emo_keys)
+            .or_else(|| Self::decrypt_with_extra_aes_keys(raw, extra_aes_keys))
+            .or_else(|| {
+                decrypt_dat_bytes(raw, self.image_xor_key, self.image_aes_key.as_deref()).ok()
+            })?;
+        if dec.ext == "wxgf" || is_wxgf_format(&dec.bytes) {
+            let transcoded = transcode_wxgf(&dec.bytes, self.ffmpeg_path.as_deref(), true)
+                .and_then(|img| {
+                    if img.bytes.len() <= MAX_PREVIEW_BYTES {
+                        Some(img)
+                    } else {
+                        transcode_wxgf(&dec.bytes, self.ffmpeg_path.as_deref(), false)
+                    }
+                })
+                .or_else(|| transcode_wxgf(&dec.bytes, self.ffmpeg_path.as_deref(), false))?;
+            dec = transcoded;
+        }
+        let (_, mime) = detect_decrypted_media_format(&dec.bytes)?;
+        if !matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+            return None;
+        }
+        if dec.bytes.len() <= MAX_PREVIEW_BYTES {
+            return Some(format!("data:{mime};base64,{}", BASE64_STD.encode(&dec.bytes)));
+        }
+        let (resized, resized_mime) =
+            resize_image_to_preview_png(&dec.bytes, dec.ext, self.ffmpeg_path.as_deref())?;
+        if !matches!(resized_mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+            return None;
+        }
+        Some(format!(
+            "data:{resized_mime};base64,{}",
+            BASE64_STD.encode(&resized)
+        ))
+    }
+
+    fn try_read_file_preview(&self, p: &Path, extra_aes_keys: &[[u8; 16]]) -> Option<String> {
+        if let Ok(meta) = fs::metadata(p) {
+            if meta.len() > MAX_RAW_EMOTICON_BYTES as u64 {
+                return None;
+            }
+        }
+        let raw = fs::read(p).ok()?;
+        self.decode_payload_to_uri(&raw, extra_aes_keys)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_preview_data_uri(&mut self, md5: &str) -> Option<String> {
+        self.load_preview_data_uri_with_hint(md5, None)
+    }
+
+    pub(crate) fn load_preview_data_uri_with_hint(
+        &mut self,
+        md5: &str,
+        hint: Option<&EmojiResolveHint>,
+    ) -> Option<String> {
+        let md5_lower = md5.trim().to_ascii_lowercase();
+        if md5_lower.len() < 4 || !md5_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        let mut candidate_md5s: Vec<String> = vec![md5_lower.clone()];
+        let push_md5 = |dst: &mut Vec<String>, m: &str| {
+            let norm = m.trim().to_ascii_lowercase();
+            if norm.len() >= 4
+                && norm.bytes().all(|b| b.is_ascii_hexdigit())
+                && !dst.iter().any(|x| x == &norm)
+            {
+                dst.push(norm);
+            }
+        };
+        if let Some(h) = hint {
+            for alt in &h.alt_md5s {
+                push_md5(&mut candidate_md5s, alt);
+            }
+        }
+        if let Some(ns) = self.non_store_index.get(&md5_lower) {
+            if let Some(ext) = &ns.extern_md5 {
+                push_md5(&mut candidate_md5s, ext);
+            }
+        }
+
+        let mut extra_aes_keys: Vec<[u8; 16]> = Vec::new();
+        let mut push_key = |raw_k: &str| {
+            if let Some(k) = parse_emoji_aes_key_16(raw_k) {
+                if !extra_aes_keys.contains(&k) {
+                    extra_aes_keys.push(k);
+                }
+            }
+        };
+        if let Some(h) = hint {
+            for k in &h.aes_keys {
+                push_key(k);
+            }
+        }
+        for cm in &candidate_md5s {
+            if let Some(ns) = self.non_store_index.get(cm) {
+                if let Some(k) = &ns.aes_key {
+                    push_key(k);
+                }
+            }
+        }
+
+        // 1. Standalone files across Persist, cache/, business/emoticon/*, Thumb, msg/emoticon, emoticon
+        for cm in &candidate_md5s {
+            if let Some(paths) = self.emoticon_files.get(cm).cloned() {
+                for p in paths {
+                    if let Some(uri) = self.try_read_file_preview(&p, &extra_aes_keys) {
+                        return Some(uri);
+                    }
+                }
+            }
+        }
+
+        // 2. Store bundles (PersistStore / ThumbStore)
+        for cm in &candidate_md5s {
+            if let Some(entry) = self.store_index.get(cm).cloned() {
+                if entry.package_md5.len() >= 2 {
+                    for (sub, off, sz) in [
+                        ("PersistStore", entry.emoticon_offset, entry.emoticon_size),
+                        ("ThumbStore", entry.thumb_offset, entry.thumb_size),
+                    ] {
+                        if sz == 0 || sz > MAX_RAW_EMOTICON_BYTES {
+                            continue;
+                        }
+                        let slice_opt =
+                            self.load_store_bundle(sub, &entry.package_md5).and_then(|bundle| {
+                                let end = off.checked_add(sz)?;
+                                if end <= bundle.len() {
+                                    Some(bundle[off..end].to_vec())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(slice) = slice_opt {
+                            if let Some(uri) = self.decode_payload_to_uri(&slice, &extra_aes_keys) {
+                                return Some(uri);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Hardlink fallback
+        for cm in &candidate_md5s {
+            if let Some(p) = self.hardlinks.get(cm).cloned() {
+                if let Some(uri) = self.try_read_file_preview(&p, &extra_aes_keys) {
+                    return Some(uri);
+                }
+            }
+        }
+
+        // 4. Targeted msg/attach/<conv_md5> probe
+        if let Some(h) = hint {
+            for p in probe_attach_dirs_for_md5s(&self.account_dir, &h.conv_md5s, &candidate_md5s) {
+                if let Some(uri) = self.try_read_file_preview(&p, &extra_aes_keys) {
+                    return Some(uri);
+                }
+            }
+        }
+
+        // 5. SSRF-safe bounded Tencent CDN fallback
+        let mut cdn_urls: Vec<String> = Vec::new();
+        let mut push_url = |u: &str| {
+            let t = u.trim();
+            if !t.is_empty()
+                && is_allowed_emoji_cdn_url(t)
+                && !cdn_urls.iter().any(|x| x == t)
+            {
+                cdn_urls.push(t.to_string());
+            }
+        };
+        if let Some(h) = hint {
+            for u in &h.plain_urls {
+                push_url(u);
+            }
+        }
+        for cm in &candidate_md5s {
+            if let Some(ns) = self.non_store_index.get(cm) {
+                for u in [&ns.cdn_url, &ns.thumb_url, &ns.tp_url].into_iter().flatten() {
+                    push_url(u);
+                }
+            }
+        }
+        if let Some(h) = hint {
+            for u in &h.encrypted_urls {
+                push_url(u);
+            }
+        }
+        for cm in &candidate_md5s {
+            if let Some(ns) = self.non_store_index.get(cm) {
+                for u in [&ns.encrypt_url, &ns.extern_url].into_iter().flatten() {
+                    push_url(u);
+                }
+            }
+        }
+        for url in cdn_urls.into_iter().take(MAX_EMOJI_CDN_ATTEMPTS) {
+            if let Some(raw) = fetch_allowed_emoji_cdn_bytes(&url) {
+                if let Some(uri) = self.decode_payload_to_uri(&raw, &extra_aes_keys) {
+                    return Some(uri);
+                }
+            }
+        }
+
+        None
+    }
 }
 
 fn find_hevc_start_offset(bytes: &[u8]) -> Option<usize> {

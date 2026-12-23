@@ -1262,17 +1262,30 @@ pub fn require_open_account(
     }
     let layout = checked_layout(vault, &acc)?;
     if acc.wcdb_passphrase_hex.is_some() {
-        let missing_msg_shard = layout.message_dbs.iter().any(|mdb| {
-            let rel = mdb
+        let candidate_dbs: Vec<&Path> = layout
+            .message_dbs
+            .iter()
+            .map(|p| p.as_path())
+            .chain(layout.sns_dbs.iter().map(|p| p.as_path()))
+            .chain(layout.contact_db.as_deref())
+            .chain(layout.head_image_db.as_deref())
+            .chain(layout.emoticon_db.as_deref())
+            .chain(layout.hardlink_db.as_deref())
+            .collect();
+        let missing_db_key = candidate_dbs.iter().any(|dbp| {
+            if crate::wcdb::is_plaintext_sqlite(dbp) {
+                return false;
+            }
+            let rel = dbp
                 .strip_prefix(&layout.storage_root)
-                .unwrap_or(mdb.as_path())
+                .unwrap_or(*dbp)
                 .to_string_lossy()
                 .replace('\\', "/");
             !acc.per_db_keys
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case(&rel))
         });
-        if missing_msg_shard {
+        if missing_db_key {
             let vault_key_path = vault.paths().vault_dir.join(format!("keys-{}.json", acc.storage_id()));
             let derived = sync_derived_shard_keys(
                 &layout.storage_root,
@@ -1413,17 +1426,133 @@ pub fn handle_list_contacts(
         remote_avatar_ref: c.remote_avatar_ref.clone(),
     };
 
+    let enrich_head_image = |rec: &mut NativeContactRecord| {
+        if rec.avatar_ref.trim().is_empty() {
+            if let Some(uri) = crate::wcdb::read_head_image_data_uri(
+                &layout,
+                acc.database_key_hex.as_deref(),
+                &acc.per_db_keys,
+                Some(&snap),
+                &rec.username,
+            ) {
+                rec.avatar_ref = uri;
+            }
+        }
+    };
+
     // Lookup support
     let lookup_result = req.lookup.as_ref().map(|lk| {
         let wanted: HashSet<&str> = lk.usernames.iter().map(|s| s.as_str()).collect();
+        let enrich = lk.usernames.len() <= 32;
         ContactLookupResult {
             items: all
                 .iter()
                 .filter(|c| wanted.contains(c.username.as_str()))
-                .map(to_native)
+                .map(|c| {
+                    let mut rec = to_native(c);
+                    if enrich {
+                        enrich_head_image(&mut rec);
+                    }
+                    rec
+                })
                 .collect(),
         }
     });
+
+    const CONTACT_EXACT_PREFIX: &str = "__alpha_contact_exact:";
+    const CONTACT_TICKET_PREFIX: &str = "__alpha_contact_ticket:";
+    let trimmed_q = req.query.trim();
+    if let Some(exact_id) = trimmed_q.strip_prefix(CONTACT_EXACT_PREFIX) {
+        let exact_id = exact_id.trim();
+        let mut matched: Vec<NativeContactRecord> = Vec::new();
+        if !exact_id.is_empty() {
+            let found = all
+                .iter()
+                .find(|c| c.username == exact_id)
+                .or_else(|| all.iter().find(|c| c.username.eq_ignore_ascii_case(exact_id)));
+            if let Some(c) = found {
+                let mut rec = to_native(c);
+                enrich_head_image(&mut rec);
+                matched.push(rec);
+            } else {
+                let nick = crate::wcdb::find_member_name_in_chatrooms(
+                    &layout,
+                    acc.database_key_hex.as_deref(),
+                    &acc.per_db_keys,
+                    Some(&snap),
+                    exact_id,
+                );
+                let head_img = crate::wcdb::read_head_image_data_uri(
+                    &layout,
+                    acc.database_key_hex.as_deref(),
+                    &acc.per_db_keys,
+                    Some(&snap),
+                    exact_id,
+                );
+                if nick.is_some() || head_img.is_some() {
+                    matched.push(NativeContactRecord {
+                        username: exact_id.to_string(),
+                        display_name: nick.clone().unwrap_or_else(|| exact_id.to_string()),
+                        alias: String::new(),
+                        remark: String::new(),
+                        nickname: nick.unwrap_or_default(),
+                        avatar_ref: head_img.unwrap_or_default(),
+                        local_type: 0,
+                        flags: 0,
+                        source_table: "chat_room".to_string(),
+                        fields: Vec::new(),
+                        remote_avatar_ref: String::new(),
+                    });
+                }
+            }
+        }
+        let offset = req.offset as usize;
+        let limit = req.limit.clamp(1, 1000) as usize;
+        let items: Vec<NativeContactRecord> = matched.into_iter().skip(offset).take(limit).collect();
+        return Ok(ContactsResponse {
+            response: Some(ListContactsResponse {
+                items,
+                source_database: layout
+                    .contact_db
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                source_table: "contact".to_string(),
+                directory: None,
+                lookup: lookup_result,
+            }),
+        });
+    }
+    if let Some(ticket) = trimmed_q.strip_prefix(CONTACT_TICKET_PREFIX) {
+        let ticket = ticket.trim();
+        let offset = req.offset as usize;
+        let limit = req.limit.clamp(1, 1000) as usize;
+        let items: Vec<NativeContactRecord> = if ticket.is_empty() {
+            Vec::new()
+        } else {
+            all.iter()
+                .filter(|c| c.encrypt_username == ticket)
+                .skip(offset)
+                .take(limit)
+                .map(|c| {
+                    let mut rec = to_native(c);
+                    enrich_head_image(&mut rec);
+                    rec
+                })
+                .collect()
+        };
+        return Ok(ContactsResponse {
+            response: Some(ListContactsResponse {
+                items,
+                source_database: layout
+                    .contact_db
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                source_table: "contact".to_string(),
+                directory: None,
+                lookup: lookup_result,
+            }),
+        });
+    }
 
     // Directory page (when requested)
     let directory = req.directory.as_ref().map(|dir| {

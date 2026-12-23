@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use md5::{Digest, Md5};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -69,9 +71,11 @@ pub struct AccountDbLayout {
     pub contact_db: Option<PathBuf>,
     pub message_dbs: Vec<PathBuf>,
     pub hardlink_db: Option<PathBuf>,
+    pub head_image_db: Option<PathBuf>,
     pub media_dbs: Vec<PathBuf>,
     pub emoticon_db: Option<PathBuf>,
     pub sns_db: Option<PathBuf>,
+    pub sns_dbs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +115,7 @@ pub struct ContactRow {
     pub region_country: String,
     pub region_province: String,
     pub region_city: String,
+    pub encrypt_username: String,
     pub extra_buffer: Vec<u8>,
 }
 
@@ -134,6 +139,7 @@ pub struct ParsedMessage {
     pub voice_transcript: String,
     pub media_md5s: Vec<String>,
     pub media_size_bytes: Option<u64>,
+    pub voice_duration_ms: Option<u64>,
     pub file_name: Option<String>,
     pub is_pat_all: bool,
     pub is_pat_self_mention: bool,
@@ -251,6 +257,13 @@ pub fn inspect_layout(storage_root: &Path) -> Result<AccountDbLayout, EngineErro
     .into_iter()
     .find(|p| p.is_file());
 
+    let head_image_db = [
+        storage_root.join("head_image").join("head_image.db"),
+        storage_root.join("head_image.db"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+
     let emoticon_db = [
         storage_root.join("emoticon").join("emoticon.db"),
         storage_root.join("emoticon.db"),
@@ -258,12 +271,68 @@ pub fn inspect_layout(storage_root: &Path) -> Result<AccountDbLayout, EngineErro
     .into_iter()
     .find(|p| p.is_file());
 
-    let sns_db = [
-        storage_root.join("sns").join("sns.db"),
-        storage_root.join("sns.db"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
+    let mut sns_dbs = Vec::new();
+    let mut seen_sns_dbs = HashSet::new();
+    let push_sns_db = |p: PathBuf, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
+        if !p.is_file() {
+            return;
+        }
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !lower.ends_with(".db") {
+            return;
+        }
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    };
+    let collect_dir_sns_dbs = |dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut cands: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_ascii_lowercase().ends_with(".db"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        cands.sort_by(|a, b| {
+            let a_primary = a
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.eq_ignore_ascii_case("sns.db"))
+                .unwrap_or(false);
+            let b_primary = b
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.eq_ignore_ascii_case("sns.db"))
+                .unwrap_or(false);
+            b_primary.cmp(&a_primary).then_with(|| a.cmp(b))
+        });
+        for p in cands {
+            push_sns_db(p, out, seen);
+        }
+    };
+    collect_dir_sns_dbs(&storage_root.join("sns"), &mut sns_dbs, &mut seen_sns_dbs);
+    collect_dir_sns_dbs(
+        &account_dir.join("db_storage").join("sns"),
+        &mut sns_dbs,
+        &mut seen_sns_dbs,
+    );
+    push_sns_db(storage_root.join("sns.db"), &mut sns_dbs, &mut seen_sns_dbs);
+    for p in collect_numbered_dbs(storage_root, "sns") {
+        push_sns_db(p, &mut sns_dbs, &mut seen_sns_dbs);
+    }
+    let sns_db = sns_dbs.first().cloned();
 
     let mut message_dbs = Vec::new();
     let mut seen_msg_dbs = HashSet::new();
@@ -298,9 +367,11 @@ pub fn inspect_layout(storage_root: &Path) -> Result<AccountDbLayout, EngineErro
         contact_db,
         message_dbs,
         hardlink_db,
+        head_image_db,
         media_dbs,
         emoticon_db,
         sns_db,
+        sns_dbs,
     })
 }
 
@@ -891,7 +962,7 @@ pub fn normalize_unix_ms(ts: i64) -> i64 {
 }
 
 pub fn classify_conversation_kind(username: &str, session_type: i64) -> i32 {
-    let lower = username.to_ascii_lowercase();
+    let lower = username.trim().to_ascii_lowercase();
     if lower.ends_with("@chatroom") || lower.ends_with("@im.chatroom") {
         2 // GROUP
     } else if lower.starts_with("gh_")
@@ -899,27 +970,47 @@ pub fn classify_conversation_kind(username: &str, session_type: i64) -> i32 {
         || session_type == 3
     {
         3 // OFFICIAL
-    } else if matches!(
-        lower.as_str(),
-        "weixin"
-            | "filehelper"
-            | "fmessage"
-            | "notifymessage"
-            | "floatbottle"
-            | "medianote"
-            | "qmessage"
-            | "qqmail"
-            | "tmessage"
-            | "weibo"
-            | "lbsapp"
-            | "shakeapp"
-            | "feedsapp"
-            | "voipapp"
-            | "voicevoipapp"
-            | "officialaccounts"
-            | "service_notification"
-            | "helper_entry"
-    ) || session_type == 4
+    } else if lower.ends_with("@app")
+        || lower.ends_with("@kefu.openim")
+        || matches!(
+            lower.as_str(),
+            "weixin"
+                | "filehelper"
+                | "fmessage"
+                | "notifymessage"
+                | "floatbottle"
+                | "medianote"
+                | "qmessage"
+                | "qqmail"
+                | "tmessage"
+                | "weibo"
+                | "lbsapp"
+                | "shakeapp"
+                | "feedsapp"
+                | "voipapp"
+                | "voicevoipapp"
+                | "officialaccounts"
+                | "service_notification"
+                | "helper_entry"
+                | "mphelper"
+                | "masssendapp"
+                | "readerapp"
+                | "exmail_tool"
+                | "chatroom_session_box"
+                | "message_fold"
+                | "qqsync"
+                | "topstoryapp"
+                | "blogapp"
+                | "facebookapp"
+                | "qqfriend"
+                | "googlecontact"
+                | "meishiapp"
+                | "linkedinplugin"
+                | "wechatpay"
+                | "wxpay"
+                | "payhelper"
+        )
+        || session_type == 4
     {
         4 // SYSTEM
     } else {
@@ -947,7 +1038,14 @@ pub fn read_contacts_all(
     let mut result = Vec::new();
     let mut seen = HashSet::new();
 
-    for table in ["contact", "Contact", "stranger", "Stranger"] {
+    for table in [
+        "contact",
+        "Contact",
+        "stranger",
+        "Stranger",
+        "openim_contact",
+        "OpenIMContact",
+    ] {
         let Some(actual_table) = find_table_case_insensitive(&conn, table) else {
             continue;
         };
@@ -1010,7 +1108,7 @@ pub fn read_contacts_all(
                     {} , {}, {}, {}, {}, \
                     COALESCE({flag_col}, 0) AS flag_val, \
                     COALESCE({verify_col}, 0) AS verify_val, \
-                    {}, {}, {}, {}, \
+                    {}, {}, {}, {}, {}, \
                     {extra_col} AS extra_buf \
              FROM \"{actual_table}\"",
             col_or_null("remark", "remark"),
@@ -1022,6 +1120,7 @@ pub fn read_contacts_all(
             col_or_null("country", "country"),
             col_or_null("province", "province"),
             col_or_null("city", "city"),
+            col_or_null("encrypt_username", "encrypt_username"),
         );
 
         let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -1041,7 +1140,8 @@ pub fn read_contacts_all(
             let country: String = row.get(10).unwrap_or_default();
             let province: String = row.get(11).unwrap_or_default();
             let city: String = row.get(12).unwrap_or_default();
-            let extra_buf: Vec<u8> = match row.get_ref(13) {
+            let encrypt_username: String = row.get(13).unwrap_or_default();
+            let extra_buf: Vec<u8> = match row.get_ref(14) {
                 Ok(ValueRef::Blob(b)) => b.to_vec(),
                 _ => Vec::new(),
             };
@@ -1059,6 +1159,7 @@ pub fn read_contacts_all(
                 country,
                 province,
                 city,
+                encrypt_username,
                 extra_buf,
             ))
         }) else {
@@ -1081,6 +1182,7 @@ pub fn read_contacts_all(
                 country,
                 province,
                 city,
+                encrypt_username,
                 extra_buf,
             ) = item;
             if username.trim().is_empty() {
@@ -1123,20 +1225,364 @@ pub fn read_contacts_all(
                 region_country: country,
                 region_province: province,
                 region_city: city,
+                encrypt_username,
                 extra_buffer: extra_buf,
             });
         }
     }
 
-    // Deduplicate by username, keeping primary `contact` table entry first
-    let mut deduped = Vec::with_capacity(result.len());
-    let mut seen_users = HashSet::new();
+    // Deduplicate by username, keeping primary `contact` entry order while merging missing fields from stranger/openim tables
+    let mut deduped: Vec<ContactRow> = Vec::with_capacity(result.len());
+    let mut user_index: HashMap<String, usize> = HashMap::new();
     for c in result {
-        if seen_users.insert(c.username.clone()) {
+        if let Some(&idx) = user_index.get(&c.username) {
+            let dst = &mut deduped[idx];
+            if dst.remark.trim().is_empty() && !c.remark.trim().is_empty() {
+                dst.remark = c.remark;
+            }
+            if dst.nickname.trim().is_empty() && !c.nickname.trim().is_empty() {
+                dst.nickname = c.nickname;
+            }
+            if dst.alias.trim().is_empty() && !c.alias.trim().is_empty() {
+                dst.alias = c.alias;
+            }
+            if dst.avatar_ref.trim().is_empty() && !c.avatar_ref.trim().is_empty() {
+                dst.avatar_ref = c.avatar_ref;
+            }
+            if dst.remote_avatar_ref.trim().is_empty() && !c.remote_avatar_ref.trim().is_empty() {
+                dst.remote_avatar_ref = c.remote_avatar_ref;
+            }
+            if dst.encrypt_username.trim().is_empty() && !c.encrypt_username.trim().is_empty() {
+                dst.encrypt_username = c.encrypt_username;
+            }
+            if dst.display_name.trim().is_empty() || dst.display_name == dst.username {
+                if !dst.remark.trim().is_empty() {
+                    dst.display_name = dst.remark.clone();
+                } else if !dst.nickname.trim().is_empty() {
+                    dst.display_name = dst.nickname.clone();
+                } else if !dst.alias.trim().is_empty() {
+                    dst.display_name = dst.alias.clone();
+                }
+            }
+        } else {
+            user_index.insert(c.username.clone(), deduped.len());
             deduped.push(c);
         }
     }
     Ok(deduped)
+}
+
+fn is_valid_member_wxid(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 2 || t.len() > 128 {
+        return false;
+    }
+    if t.contains("@chatroom") || t.contains("@im.chatroom") {
+        return false;
+    }
+    !t.bytes().any(|b| b <= 0x20 || b == 0x7F)
+}
+
+fn is_valid_member_display_name(s: &str, wxid: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t == wxid || t.chars().count() > 120 {
+        return false;
+    }
+    !t.chars().any(|c| c.is_control())
+}
+
+fn parse_chatroom_member_message(msg: &[u8]) -> Option<(String, String)> {
+    let mut pos = 0usize;
+    let mut wxid: Option<String> = None;
+    let mut display_name: Option<String> = None;
+    while pos < msg.len() {
+        let key = read_pb_varint(msg, &mut pos)?;
+        let field = key >> 3;
+        let wire = key & 0x07;
+        if field == 0 {
+            return None;
+        }
+        match wire {
+            0 => {
+                read_pb_varint(msg, &mut pos)?;
+            }
+            1 => {
+                pos = pos.checked_add(8)?;
+                if pos > msg.len() {
+                    return None;
+                }
+            }
+            2 => {
+                let len = usize::try_from(read_pb_varint(msg, &mut pos)?).ok()?;
+                let end = pos.checked_add(len)?;
+                if end > msg.len() {
+                    return None;
+                }
+                let slice = &msg[pos..end];
+                pos = end;
+                if field == 1 {
+                    if let Ok(s) = std::str::from_utf8(slice) {
+                        wxid = Some(s.trim().to_string());
+                    }
+                } else if field == 2 {
+                    if let Ok(s) = std::str::from_utf8(slice) {
+                        display_name = Some(s.trim().to_string());
+                    }
+                }
+            }
+            5 => {
+                pos = pos.checked_add(4)?;
+                if pos > msg.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let id = wxid?;
+    let name = display_name?;
+    if is_valid_member_wxid(&id) && is_valid_member_display_name(&name, &id) {
+        Some((id, name))
+    } else {
+        None
+    }
+}
+
+fn scan_chatroom_pb_members(buf: &[u8], depth: u8, out: &mut HashMap<String, String>) -> bool {
+    if depth > 2 || buf.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut ok = true;
+    while pos < buf.len() {
+        let Some(key) = read_pb_varint(buf, &mut pos) else {
+            ok = false;
+            break;
+        };
+        let field = key >> 3;
+        let wire = key & 0x07;
+        if field == 0 {
+            ok = false;
+            break;
+        }
+        match wire {
+            0 => {
+                if read_pb_varint(buf, &mut pos).is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+            1 => {
+                let Some(end) = pos.checked_add(8).filter(|&e| e <= buf.len()) else {
+                    ok = false;
+                    break;
+                };
+                pos = end;
+            }
+            2 => {
+                let Some(len) = read_pb_varint(buf, &mut pos).and_then(|v| usize::try_from(v).ok())
+                else {
+                    ok = false;
+                    break;
+                };
+                let Some(end) = pos.checked_add(len).filter(|&e| e <= buf.len()) else {
+                    ok = false;
+                    break;
+                };
+                let slice = &buf[pos..end];
+                pos = end;
+                if field == 1 {
+                    if let Some((id, name)) = parse_chatroom_member_message(slice) {
+                        out.entry(id).or_insert(name);
+                        continue;
+                    }
+                }
+                if depth < 2 && slice.len() >= 4 {
+                    let _ = scan_chatroom_pb_members(slice, depth + 1, out);
+                }
+            }
+            5 => {
+                let Some(end) = pos.checked_add(4).filter(|&e| e <= buf.len()) else {
+                    ok = false;
+                    break;
+                };
+                pos = end;
+            }
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    ok
+}
+
+pub fn parse_chatroom_ext_buffer(blob: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if blob.is_empty() {
+        return out;
+    }
+    let decoded: Vec<u8>;
+    let payload = if blob.len() >= 4 && blob[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        let Ok(decoder) = zstd::stream::Decoder::new(blob) else {
+            return out;
+        };
+        let mut buf = Vec::new();
+        if decoder.take(16 * 1024 * 1024).read_to_end(&mut buf).is_err() {
+            return out;
+        }
+        decoded = buf;
+        decoded.as_slice()
+    } else {
+        blob
+    };
+    let _ = scan_chatroom_pb_members(payload, 0, &mut out);
+    out
+}
+
+fn find_chatroom_table_and_cols(conn: &Connection) -> Option<(String, &'static str, &'static str)> {
+    let table = ["chat_room", "chatroom", "ChatRoom"]
+        .into_iter()
+        .find_map(|t| find_table_case_insensitive(conn, t))?;
+    let cols = table_columns(conn, &table);
+    let user_col = ["username", "user_name", "chat_room_name"]
+        .into_iter()
+        .find(|c| cols.contains(*c))?;
+    let blob_col = ["ext_buffer", "room_data"]
+        .into_iter()
+        .find(|c| cols.contains(*c))?;
+    Some((table, user_col, blob_col))
+}
+
+pub fn read_chatroom_member_names(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+    room_username: &str,
+) -> HashMap<String, String> {
+    let room = room_username.trim();
+    if room.is_empty() {
+        return HashMap::new();
+    }
+    let Some(contact_db) = &layout.contact_db else {
+        return HashMap::new();
+    };
+    let Ok(conn) = open_db_readonly(
+        contact_db,
+        &layout.storage_root,
+        default_key_hex,
+        per_db_keys,
+        snapshot_dir,
+    ) else {
+        return HashMap::new();
+    };
+    let Some((table, user_col, blob_col)) = find_chatroom_table_and_cols(&conn) else {
+        return HashMap::new();
+    };
+    let sql = format!("SELECT {blob_col} FROM \"{table}\" WHERE {user_col} = ?1 LIMIT 1");
+    let Ok(blob) = conn.query_row(&sql, params![room], |row| match row.get_ref(0) {
+        Ok(ValueRef::Blob(b)) => Ok(b.to_vec()),
+        _ => Ok(Vec::new()),
+    }) else {
+        return HashMap::new();
+    };
+    parse_chatroom_ext_buffer(&blob)
+}
+
+pub fn find_member_name_in_chatrooms(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+    target_username: &str,
+) -> Option<String> {
+    let target = target_username.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let contact_db = layout.contact_db.as_ref()?;
+    let conn = open_db_readonly(
+        contact_db,
+        &layout.storage_root,
+        default_key_hex,
+        per_db_keys,
+        snapshot_dir,
+    )
+    .ok()?;
+    let (table, _, blob_col) = find_chatroom_table_and_cols(&conn)?;
+    let sql = format!("SELECT {blob_col} FROM \"{table}\" LIMIT 500");
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let target_bytes = target.as_bytes();
+    let rows = stmt
+        .query_map([], |row| match row.get_ref(0) {
+            Ok(ValueRef::Blob(b)) => Ok(b.to_vec()),
+            _ => Ok(Vec::new()),
+        })
+        .ok()?;
+    for blob in rows.flatten() {
+        if blob.is_empty() {
+            continue;
+        }
+        let is_zstd = blob.len() >= 4 && blob[..4] == [0x28, 0xB5, 0x2F, 0xFD];
+        if !is_zstd
+            && !blob
+                .windows(target_bytes.len())
+                .any(|w| w == target_bytes)
+        {
+            continue;
+        }
+        let members = parse_chatroom_ext_buffer(&blob);
+        if let Some(name) = members.get(target) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && trimmed != target {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn read_head_image_data_uri(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+    username: &str,
+) -> Option<String> {
+    let user = username.trim();
+    if user.is_empty() {
+        return None;
+    }
+    let head_db = layout.head_image_db.as_ref()?;
+    let conn = open_db_readonly(
+        head_db,
+        &layout.storage_root,
+        default_key_hex,
+        per_db_keys,
+        snapshot_dir,
+    )
+    .ok()?;
+    let table = find_table_case_insensitive(&conn, "head_image")?;
+    let cols = table_columns(&conn, &table);
+    let ucol = ["username", "usrname"]
+        .into_iter()
+        .find(|c| cols.contains(*c))?;
+    let bcol = ["image_buffer", "small_head_buf", "data"]
+        .into_iter()
+        .find(|c| cols.contains(*c))?;
+    let sql = format!("SELECT {bcol} FROM \"{table}\" WHERE {ucol} = ?1 LIMIT 1");
+    let bytes = conn
+        .query_row(&sql, params![user], |row| match row.get_ref(0) {
+            Ok(ValueRef::Blob(b)) => Ok(b.to_vec()),
+            _ => Ok(Vec::new()),
+        })
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > 256 * 1024 {
+        return None;
+    }
+    let (_, mime) = crate::media::detect_raster_format(&bytes)?;
+    Some(format!("data:{mime};base64,{}", BASE64_STD.encode(&bytes)))
 }
 
 fn classify_contact(
@@ -1723,12 +2169,16 @@ fn read_messages_from_table(
                 let m = if raw_msg_col == "''" {
                     "''".to_string()
                 } else {
-                    format!("CASE WHEN ({lt_expr} & 4294967295) = 49 THEN {raw_msg_col} ELSE '' END")
+                    format!(
+                        "CASE WHEN ({lt_expr} & 4294967295) IN (49, 10000, 10002) THEN {raw_msg_col} ELSE '' END"
+                    )
                 };
                 let c = if raw_comp_col == "''" {
                     "''".to_string()
                 } else {
-                    format!("CASE WHEN ({lt_expr} & 4294967295) = 49 THEN {raw_comp_col} ELSE '' END")
+                    format!(
+                        "CASE WHEN ({lt_expr} & 4294967295) IN (49, 10000, 10002) THEN {raw_comp_col} ELSE '' END"
+                    )
                 };
                 (m, c, "''".to_string(), "X''".to_string())
             }
@@ -1741,14 +2191,14 @@ fn read_messages_from_table(
                     "''".to_string()
                 } else {
                     format!(
-                        "CASE WHEN ({lt_expr} & 4294967295) IN (1, 49) THEN {raw_msg_col} ELSE '' END"
+                        "CASE WHEN ({lt_expr} & 4294967295) IN (1, 49, 10000, 10002) THEN {raw_msg_col} ELSE '' END"
                     )
                 };
                 let c = if raw_comp_col == "''" {
                     "''".to_string()
                 } else {
                     format!(
-                        "CASE WHEN ({lt_expr} & 4294967295) IN (1, 49) THEN {raw_comp_col} ELSE '' END"
+                        "CASE WHEN ({lt_expr} & 4294967295) IN (1, 49, 10000, 10002) THEN {raw_comp_col} ELSE '' END"
                     )
                 };
                 (m, c, "''".to_string(), "X''".to_string())
@@ -1876,6 +2326,55 @@ fn read_messages_from_table(
     }
 }
 
+pub(crate) fn is_pat_message(local_type: u64, body: &str) -> bool {
+    let base_type = (local_type & 0xFFFF_FFFF) as u32;
+    let sub_type = (local_type >> 32) as u32;
+    match base_type {
+        49 => {
+            sub_type == 62
+                || extract_xml_text(body, "type")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    == Some(62)
+                || find_ascii_ci(body, b"<patmsg").is_some()
+                || find_ascii_ci(body, b"<patinfo").is_some()
+        }
+        10000 | 10002 => {
+            find_ascii_ci(body, b"type=\"pat\"").is_some()
+                || find_ascii_ci(body, b"type='pat'").is_some()
+                || find_ascii_ci(body, b"type=\"patmsg\"").is_some()
+                || find_ascii_ci(body, b"type='patmsg'").is_some()
+                || find_ascii_ci(body, b"<pat>").is_some()
+                || find_ascii_ci(body, b"<patmsg").is_some()
+                || find_ascii_ci(body, b"<patinfo").is_some()
+                || body.contains("拍了拍")
+                || find_ascii_ci(body, b"tickled").is_some()
+        }
+        _ => false,
+    }
+}
+
+fn infer_pat_is_mine_single(body: &str, clean_my: &str) -> Option<bool> {
+    if let Some(u) = extract_xml_text_ci(body, "fromUser") {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && !clean_my.is_empty() {
+            return Some(clean_account_subject_id(trimmed).eq_ignore_ascii_case(clean_my));
+        }
+    }
+    if body.contains("你拍了拍")
+        || body.contains("我拍了拍")
+        || find_ascii_ci(body, b"you tickled").is_some()
+    {
+        Some(true)
+    } else if body.contains("拍了拍你")
+        || body.contains("拍了拍我")
+        || find_ascii_ci(body, b"tickled you").is_some()
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_message_aggregate_lite(
     conversation_id: &str,
@@ -1915,9 +2414,24 @@ fn parse_message_aggregate_lite(
         && (!clean_sender.is_empty() && clean_sender.eq_ignore_ascii_case(&clean_my));
 
     let base_type = (local_type & 0xFFFF_FFFF) as u32;
-    let is_system = base_type == 10000 || base_type == 10002;
+    let is_pat = is_pat_message(local_type, body_slice);
+    let is_system = (base_type == 10000 || base_type == 10002) && !is_pat;
     let direction = if is_system {
         3
+    } else if is_pat {
+        match infer_pat_is_mine_single(body_slice, &clean_my) {
+            Some(true) => 2,
+            Some(false) => 1,
+            None => {
+                if is_self || (status == 2 && sender_id.is_empty()) {
+                    2
+                } else if !sender_id.is_empty() || !is_group {
+                    1
+                } else {
+                    0
+                }
+            }
+        }
     } else if is_self || (status == 2 && sender_id.is_empty()) {
         2
     } else if !sender_id.is_empty() || !is_group {
@@ -1935,22 +2449,32 @@ fn parse_message_aggregate_lite(
         47 => ("emoji", "emoji"),
         48 => ("location", "location"),
         49 => {
-            let app_type = extract_xml_text(body_slice, "type")
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(0);
-            match app_type {
-                6 => ("file", "file"),
-                8 => ("emoji", "emoji"),
-                19 => ("chat-record", "other"),
-                33 | 36 => ("link", "mini_program"),
-                57 => ("quote", "text"),
-                2000 => ("transfer", "transfer"),
-                2001 | 2003 => ("red-packet", "red_packet"),
-                _ => ("link", "link"),
+            if is_pat {
+                ("system", "pat")
+            } else {
+                let app_type = extract_xml_text(body_slice, "type")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                match app_type {
+                    6 => ("file", "file"),
+                    8 => ("emoji", "emoji"),
+                    19 => ("chat-record", "other"),
+                    33 | 36 => ("link", "mini_program"),
+                    57 => ("quote", "text"),
+                    2000 => ("transfer", "transfer"),
+                    2001 | 2003 => ("red-packet", "red_packet"),
+                    _ => ("link", "link"),
+                }
             }
         }
         50 | 52 | 53 => ("call", "call"),
-        10000 | 10002 => ("system", "other"),
+        10000 | 10002 => {
+            if is_pat {
+                ("system", "pat")
+            } else {
+                ("system", "other")
+            }
+        }
         _ => ("other", "other"),
     };
 
@@ -1979,6 +2503,7 @@ fn parse_message_aggregate_lite(
         voice_transcript: String::new(),
         media_md5s: Vec::new(),
         media_size_bytes: None,
+        voice_duration_ms: None,
         file_name: None,
         is_pat_all: false,
         is_pat_self_mention: false,
@@ -2078,9 +2603,24 @@ fn parse_message_content(
         && (!clean_sender.is_empty() && clean_sender.eq_ignore_ascii_case(&clean_my));
 
     let base_type = (local_type & 0xFFFF_FFFF) as u32;
-    let is_system = base_type == 10000 || base_type == 10002;
+    let is_pat = is_pat_message(local_type, &body);
+    let is_system = (base_type == 10000 || base_type == 10002) && !is_pat;
     let direction = if is_system {
         3 // SYSTEM
+    } else if is_pat {
+        match infer_pat_is_mine_single(&body, &clean_my) {
+            Some(true) => 2,
+            Some(false) => 1,
+            None => {
+                if is_self || (status == 2 && sender_id.is_empty()) {
+                    2 // OUTBOUND
+                } else if !sender_id.is_empty() || !is_group {
+                    1 // INBOUND
+                } else {
+                    0 // UNSPECIFIED
+                }
+            }
+        }
     } else if is_self || (status == 2 && sender_id.is_empty()) {
         2 // OUTBOUND
     } else if !sender_id.is_empty() || !is_group {
@@ -2094,6 +2634,7 @@ fn parse_message_content(
     let mut display_text = body.clone();
     let mut media_md5s = Vec::new();
     let mut media_size_bytes = None;
+    let mut voice_duration_ms = None;
     let mut file_name = None;
     let mut is_pat_all = false;
     let mut is_pat_self_mention = false;
@@ -2148,6 +2689,7 @@ fn parse_message_content(
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
             if dur_ms > 0 {
+                voice_duration_ms = Some(dur_ms as u64);
                 display_text = format!("[语音 {}s]", (dur_ms + 500) / 1000);
                 let obj = serde_json::json!({ "kind": "voice", "durationMs": dur_ms });
                 display_json = serde_json::to_vec(&obj).unwrap_or_default();
@@ -2201,6 +2743,11 @@ fn parse_message_content(
             aggregate_category = "emoji";
             if let Some(md5) = extract_xml_attr(&body, "emoji", "md5") {
                 push_unique_md5(&mut media_md5s, md5);
+            } else if let Some(md5) = extract_xml_text_ci(&body, "md5") {
+                push_unique_md5(&mut media_md5s, md5);
+            }
+            if let Some(ext_md5) = extract_xml_attr(&body, "emoji", "externmd5") {
+                push_unique_md5(&mut media_md5s, ext_md5);
             }
             for tok in extract_32_hex_tokens(packed_info) {
                 push_unique_md5(&mut media_md5s, tok);
@@ -2226,115 +2773,129 @@ fn parse_message_content(
             }
         }
         49 => {
-            let app_type = extract_xml_text(&body, "type")
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(0);
-            let title = extract_xml_text(&body, "title").unwrap_or_default();
-            let des = extract_xml_text(&body, "des").unwrap_or_default();
-            let url = extract_xml_text(&body, "url").unwrap_or_default();
-            let md5 = extract_xml_text(&body, "md5");
-            if let Some(m) = md5 {
-                push_unique_md5(&mut media_md5s, m);
-            }
-            for tok in extract_32_hex_tokens(packed_info) {
-                push_unique_md5(&mut media_md5s, tok);
-            }
-            if let Some(tot) = extract_xml_text(&body, "totallen").and_then(|s| s.parse::<u64>().ok()) {
-                media_size_bytes = Some(tot);
-            }
+            if is_pat {
+                export_kind = "system";
+                aggregate_category = "pat";
+                let tpl = extract_xml_text_ci(&body, "templete")
+                    .or_else(|| extract_xml_text_ci(&body, "template"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                display_text = if tpl.is_empty() {
+                    "[拍一拍]".to_string()
+                } else {
+                    tpl
+                };
+            } else {
+                let app_type = extract_xml_text(&body, "type")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let title = extract_xml_text(&body, "title").unwrap_or_default();
+                let des = extract_xml_text(&body, "des").unwrap_or_default();
+                let url = extract_xml_text(&body, "url").unwrap_or_default();
+                let md5 = extract_xml_text(&body, "md5");
+                if let Some(m) = md5 {
+                    push_unique_md5(&mut media_md5s, m);
+                }
+                for tok in extract_32_hex_tokens(packed_info) {
+                    push_unique_md5(&mut media_md5s, tok);
+                }
+                if let Some(tot) = extract_xml_text(&body, "totallen").and_then(|s| s.parse::<u64>().ok()) {
+                    media_size_bytes = Some(tot);
+                }
 
-            match app_type {
-                6 => {
-                    export_kind = "file";
-                    aggregate_category = "file";
-                    if !title.is_empty() {
-                        file_name = Some(title.clone());
+                match app_type {
+                    6 => {
+                        export_kind = "file";
+                        aggregate_category = "file";
+                        if !title.is_empty() {
+                            file_name = Some(title.clone());
+                        }
+                        display_text = if title.is_empty() {
+                            "[文件]".to_string()
+                        } else {
+                            format!("[文件] {title}")
+                        };
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("kind".to_string(), serde_json::json!("file"));
+                        if !title.is_empty() {
+                            obj.insert("fileName".to_string(), serde_json::json!(title));
+                        }
+                        if let Some(sz) = media_size_bytes {
+                            obj.insert("fileSize".to_string(), serde_json::json!(sz.to_string()));
+                        }
+                        display_json = serde_json::to_vec(&Value::Object(obj)).unwrap_or_default();
                     }
-                    display_text = if title.is_empty() {
-                        "[文件]".to_string()
-                    } else {
-                        format!("[文件] {title}")
-                    };
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("kind".to_string(), serde_json::json!("file"));
-                    if !title.is_empty() {
-                        obj.insert("fileName".to_string(), serde_json::json!(title));
+                    8 => {
+                        export_kind = "emoji";
+                        aggregate_category = "emoji";
+                        display_text = "[表情]".to_string();
                     }
-                    if let Some(sz) = media_size_bytes {
-                        obj.insert("fileSize".to_string(), serde_json::json!(sz.to_string()));
+                    19 => {
+                        export_kind = "chat-record";
+                        aggregate_category = "other";
+                        display_text = if title.is_empty() {
+                            "[聊天记录]".to_string()
+                        } else {
+                            format!("[聊天记录] {title}")
+                        };
                     }
-                    display_json = serde_json::to_vec(&Value::Object(obj)).unwrap_or_default();
-                }
-                8 => {
-                    export_kind = "emoji";
-                    aggregate_category = "emoji";
-                    display_text = "[表情]".to_string();
-                }
-                19 => {
-                    export_kind = "chat-record";
-                    aggregate_category = "other";
-                    display_text = if title.is_empty() {
-                        "[聊天记录]".to_string()
-                    } else {
-                        format!("[聊天记录] {title}")
-                    };
-                }
-                33 | 36 => {
-                    export_kind = "link";
-                    aggregate_category = "mini_program";
-                    display_text = if title.is_empty() {
-                        "[小程序]".to_string()
-                    } else {
-                        format!("[小程序] {title}")
-                    };
-                }
-                57 => {
-                    export_kind = "quote";
-                    aggregate_category = "text";
-                    display_text = if title.is_empty() { "[引用]".to_string() } else { title.clone() };
-                }
-                2000 => {
-                    export_kind = "transfer";
-                    aggregate_category = "transfer";
-                    let fee = extract_xml_text(&body, "feedesc").unwrap_or_default();
-                    display_text = if fee.is_empty() {
-                        "[转账]".to_string()
-                    } else {
-                        format!("[转账] {fee}")
-                    };
-                }
-                2001 | 2003 => {
-                    export_kind = "red-packet";
-                    aggregate_category = "red_packet";
-                    let w = extract_xml_text(&body, "sendertitle").unwrap_or_default();
-                    display_text = if w.is_empty() {
-                        "[红包]".to_string()
-                    } else {
-                        format!("[红包] {w}")
-                    };
-                }
-                _ => {
-                    export_kind = "link";
-                    aggregate_category = "link";
-                    display_text = if !title.is_empty() {
-                        title.clone()
-                    } else if !des.is_empty() {
-                        des.clone()
-                    } else {
-                        "[链接]".to_string()
-                    };
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("kind".to_string(), serde_json::json!("link"));
-                    if !title.is_empty() {
-                        obj.insert("title".to_string(), serde_json::json!(title));
+                    33 | 36 => {
+                        export_kind = "link";
+                        aggregate_category = "mini_program";
+                        display_text = if title.is_empty() {
+                            "[小程序]".to_string()
+                        } else {
+                            format!("[小程序] {title}")
+                        };
                     }
-                    if !des.is_empty() {
-                        obj.insert("description".to_string(), serde_json::json!(des));
+                    57 => {
+                        export_kind = "quote";
+                        aggregate_category = "text";
+                        display_text = if title.is_empty() { "[引用]".to_string() } else { title.clone() };
                     }
-                    if url.starts_with("https://") && !url.contains("aes_key") {
-                        obj.insert("linkUrl".to_string(), serde_json::json!(url));
+                    2000 => {
+                        export_kind = "transfer";
+                        aggregate_category = "transfer";
+                        let fee = extract_xml_text(&body, "feedesc").unwrap_or_default();
+                        display_text = if fee.is_empty() {
+                            "[转账]".to_string()
+                        } else {
+                            format!("[转账] {fee}")
+                        };
                     }
-                    display_json = serde_json::to_vec(&Value::Object(obj)).unwrap_or_default();
+                    2001 | 2003 => {
+                        export_kind = "red-packet";
+                        aggregate_category = "red_packet";
+                        let w = extract_xml_text(&body, "sendertitle").unwrap_or_default();
+                        display_text = if w.is_empty() {
+                            "[红包]".to_string()
+                        } else {
+                            format!("[红包] {w}")
+                        };
+                    }
+                    _ => {
+                        export_kind = "link";
+                        aggregate_category = "link";
+                        display_text = if !title.is_empty() {
+                            title.clone()
+                        } else if !des.is_empty() {
+                            des.clone()
+                        } else {
+                            "[链接]".to_string()
+                        };
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("kind".to_string(), serde_json::json!("link"));
+                        if !title.is_empty() {
+                            obj.insert("title".to_string(), serde_json::json!(title));
+                        }
+                        if !des.is_empty() {
+                            obj.insert("description".to_string(), serde_json::json!(des));
+                        }
+                        if url.starts_with("https://") && !url.contains("aes_key") {
+                            obj.insert("linkUrl".to_string(), serde_json::json!(url));
+                        }
+                        display_json = serde_json::to_vec(&Value::Object(obj)).unwrap_or_default();
+                    }
                 }
             }
         }
@@ -2343,18 +2904,9 @@ fn parse_message_content(
             aggregate_category = "call";
             display_text = "[音视频通话]".to_string();
         }
-        10000 => {
+        10000 | 10002 => {
             export_kind = "system";
-            aggregate_category = "other";
-            display_text = strip_xml_tags(&body);
-        }
-        10002 => {
-            export_kind = "system";
-            if body.contains(r#"type="pat""#) || body.contains("<pat>") {
-                aggregate_category = "pat";
-            } else {
-                aggregate_category = "other";
-            }
+            aggregate_category = if is_pat { "pat" } else { "other" };
             display_text = strip_xml_tags(&body);
         }
         _ => {
@@ -2388,6 +2940,7 @@ fn parse_message_content(
         voice_transcript: String::new(),
         media_md5s,
         media_size_bytes,
+        voice_duration_ms,
         file_name,
         is_pat_all,
         is_pat_self_mention,
@@ -2395,7 +2948,7 @@ fn parse_message_content(
     }
 }
 
-fn extract_xml_text(xml: &str, target_tag: &str) -> Option<String> {
+pub(crate) fn extract_xml_text(xml: &str, target_tag: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut in_target = false;
@@ -2428,26 +2981,170 @@ fn extract_xml_text(xml: &str, target_tag: &str) -> Option<String> {
     None
 }
 
-fn extract_xml_attr(xml: &str, tag: &str, attr_name: &str) -> Option<String> {
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';').filter(|&i| i <= 10) {
+            let entity = &after[1..semi];
+            let replaced = match entity {
+                "amp" => Some("&"),
+                "quot" => Some("\""),
+                "apos" => Some("'"),
+                "lt" => Some("<"),
+                "gt" => Some(">"),
+                _ => None,
+            };
+            if let Some(ch) = replaced {
+                out.push_str(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_xml_attr_fallback(xml: &str, tag: &str, attr_name: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let needle = format!("<{}", tag.to_ascii_lowercase());
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let after_name = start + needle.len();
+        let next_b = lower.as_bytes().get(after_name).copied().unwrap_or(b' ');
+        if !matches!(next_b, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+            search_from = after_name;
+            continue;
+        }
+        let end_rel = lower[after_name..].find('>')?;
+        let tag_body = &xml[after_name..after_name + end_rel];
+        let bytes = tag_body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len()
+                && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            {
+                i += 1;
+            }
+            let key_start = i;
+            while i < bytes.len()
+                && !matches!(bytes[i], b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            {
+                i += 1;
+            }
+            let key = &tag_body[key_start..i];
+            if key.is_empty() {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'=') {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            let val = if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let s = &tag_body[vstart..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                s
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+                    i += 1;
+                }
+                &tag_body[vstart..i]
+            };
+            if key.eq_ignore_ascii_case(attr_name) {
+                return Some(unescape_xml_entities(val));
+            }
+        }
+        search_from = after_name + end_rel + 1;
+    }
+    None
+}
+
+pub(crate) fn extract_xml_attr(xml: &str, tag: &str, attr_name: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_end_names = false;
     let mut buf = Vec::new();
+    let mut had_err = false;
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.name().as_ref().eq_ignore_ascii_case(tag.as_bytes()) =>
+            {
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == attr_name.as_bytes() {
-                        if let Ok(val) = attr.unescape_value() {
-                            return Some(val.into_owned());
+                    if attr.key.as_ref().eq_ignore_ascii_case(attr_name.as_bytes()) {
+                        match attr.unescape_value() {
+                            Ok(val) => return Some(val.into_owned()),
+                            Err(_) => {
+                                had_err = true;
+                            }
                         }
                     }
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                had_err = true;
+                break;
+            }
             _ => {}
         }
         buf.clear();
     }
-    None
+    if had_err {
+        extract_xml_attr_fallback(xml, tag, attr_name)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EmojiXmlMeta {
+    pub extern_md5: Option<String>,
+    pub aes_key: Option<String>,
+    pub cdn_url: Option<String>,
+    pub thumb_url: Option<String>,
+    pub encrypt_url: Option<String>,
+    pub extern_url: Option<String>,
+    pub tp_url: Option<String>,
+}
+
+pub(crate) fn extract_emoji_xml_meta(raw_xml: &str) -> EmojiXmlMeta {
+    let clean = |v: Option<String>| -> Option<String> {
+        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    EmojiXmlMeta {
+        extern_md5: clean(extract_xml_attr(raw_xml, "emoji", "externmd5")),
+        aes_key: clean(extract_xml_attr(raw_xml, "emoji", "aeskey")),
+        cdn_url: clean(extract_xml_attr(raw_xml, "emoji", "cdnurl")),
+        thumb_url: clean(extract_xml_attr(raw_xml, "emoji", "thumburl")),
+        encrypt_url: clean(extract_xml_attr(raw_xml, "emoji", "encrypturl")),
+        extern_url: clean(extract_xml_attr(raw_xml, "emoji", "externurl")),
+        tp_url: clean(extract_xml_attr(raw_xml, "emoji", "tpurl")),
+    }
 }
 
 fn strip_xml_tags(input: &str) -> String {
@@ -2484,7 +3181,7 @@ fn strip_xml_tags(input: &str) -> String {
 fn read_pb_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let mut val = 0u64;
     let mut shift = 0u32;
-    while *pos < bytes.len() && shift < 64 {
+    while *pos < bytes.len() && shift < 70 {
         let b = bytes[*pos];
         *pos += 1;
         val |= ((b & 0x7f) as u64) << shift;
@@ -2805,17 +3502,119 @@ pub fn read_store_emoticon_index(
     };
     for (pkg_id, md5_val, eoff, esz, toff, tsz) in rows.flatten() {
         let md5_lower = md5_val.trim().to_ascii_lowercase();
-        if pkg_id.trim().is_empty() || md5_lower.is_empty() || esz <= 0 || eoff < 0 {
+        let has_persist = esz > 0 && eoff >= 0;
+        let has_thumb = tsz > 0 && toff >= 0;
+        if pkg_id.trim().is_empty() || md5_lower.is_empty() || (!has_persist && !has_thumb) {
             continue;
         }
         map.insert(
             md5_lower,
             StoreEmoticonEntry {
                 package_md5: md5_hex(pkg_id.trim()),
-                emoticon_offset: eoff as usize,
-                emoticon_size: esz as usize,
+                emoticon_offset: eoff.max(0) as usize,
+                emoticon_size: esz.max(0) as usize,
                 thumb_offset: toff.max(0) as usize,
                 thumb_size: tsz.max(0) as usize,
+            },
+        );
+    }
+    map
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NonStoreEmoticonEntry {
+    pub extern_md5: Option<String>,
+    pub aes_key: Option<String>,
+    pub cdn_url: Option<String>,
+    pub thumb_url: Option<String>,
+    pub encrypt_url: Option<String>,
+    pub extern_url: Option<String>,
+    pub tp_url: Option<String>,
+}
+
+pub fn read_non_store_emoticon_index(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+) -> HashMap<String, NonStoreEmoticonEntry> {
+    let mut map = HashMap::new();
+    let Some(db_path) = &layout.emoticon_db else {
+        return map;
+    };
+    let Ok(conn) = open_db_readonly(
+        db_path,
+        &layout.storage_root,
+        default_key_hex,
+        per_db_keys,
+        snapshot_dir,
+    ) else {
+        return map;
+    };
+    let Some(table) = find_table_case_insensitive(&conn, "kNonStoreEmoticonTable") else {
+        return map;
+    };
+    let cols = table_columns(&conn, &table);
+    let col_expr = |cands: &[&str]| -> String {
+        cands
+            .iter()
+            .find(|c| cols.contains(**c))
+            .map(|c| (*c).to_string())
+            .unwrap_or_else(|| "''".to_string())
+    };
+    let Some(md5_col) = ["md5", "md5_"].into_iter().find(|c| cols.contains(*c)) else {
+        return map;
+    };
+    let sql = format!(
+        "SELECT {md5_col}, {}, {}, {}, {}, {}, {}, {} FROM \"{table}\"",
+        col_expr(&["extern_md5", "extern_md5_"]),
+        col_expr(&["aes_key", "aes_key_"]),
+        col_expr(&["cdn_url", "cdn_url_"]),
+        col_expr(&["thumb_url", "thumb_url_"]),
+        col_expr(&["encrypt_url", "encrypt_url_"]),
+        col_expr(&["extern_url", "extern_url_"]),
+        col_expr(&["tp_url", "tp_url_"]),
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return map;
+    };
+    let opt_str = |s: String| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            val_to_string(r.get_ref(0)?),
+            val_to_string(r.get_ref(1)?),
+            val_to_string(r.get_ref(2)?),
+            val_to_string(r.get_ref(3)?),
+            val_to_string(r.get_ref(4)?),
+            val_to_string(r.get_ref(5)?),
+            val_to_string(r.get_ref(6)?),
+            val_to_string(r.get_ref(7)?),
+        ))
+    }) else {
+        return map;
+    };
+    for (md5_val, ext_md5, aes_key, cdn_url, thumb_url, enc_url, ext_url, tp_url) in rows.flatten() {
+        let md5_lower = md5_val.trim().to_ascii_lowercase();
+        if md5_lower.is_empty() {
+            continue;
+        }
+        map.insert(
+            md5_lower,
+            NonStoreEmoticonEntry {
+                extern_md5: opt_str(ext_md5).map(|s| s.to_ascii_lowercase()),
+                aes_key: opt_str(aes_key),
+                cdn_url: opt_str(cdn_url),
+                thumb_url: opt_str(thumb_url),
+                encrypt_url: opt_str(enc_url),
+                extern_url: opt_str(ext_url),
+                tp_url: opt_str(tp_url),
             },
         );
     }
@@ -2996,71 +3795,885 @@ pub fn read_sns_annual_stats(
     from_unix_ms: Option<i64>,
     to_unix_ms: Option<i64>,
 ) -> Option<SnsAnnualStats> {
-    let sns_db = layout.sns_db.as_ref()?;
-    let conn = open_db_readonly(
-        sns_db,
-        &layout.storage_root,
+    let data = read_sns_detailed_report(
+        layout,
         default_key_hex,
         per_db_keys,
         snapshot_dir,
-    )
-    .ok()?;
-    let table = find_table_case_insensitive(&conn, "SnsTimeLine")
-        .or_else(|| find_table_case_insensitive(&conn, "feeds_v4"))?;
-    let cols = table_columns(&conn, &table);
-    let user_col = if cols.contains("user_name") {
-        "user_name"
-    } else if cols.contains("username") {
-        "username"
-    } else {
-        return None;
-    };
-    let time_col = if cols.contains("create_time") {
-        "create_time"
-    } else {
-        return None;
-    };
-    let type_col = if cols.contains("type") { "type" } else { "0" };
-
-    let sql = format!("SELECT {user_col}, {time_col}, {type_col} FROM \"{table}\"");
-    let mut stmt = conn.prepare(&sql).ok()?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                val_to_string(r.get_ref(0)?),
-                val_to_i64(r.get_ref(1)?).unwrap_or(0),
-                val_to_i64(r.get_ref(2)?).unwrap_or(0),
-            ))
-        })
-        .ok()?;
-
-    let clean_my = clean_account_subject_id(my_subject_id);
-    let mut posts = 0u64;
+        my_subject_id,
+        from_unix_ms,
+        to_unix_ms,
+    )?;
     let mut post_types: BTreeMap<u32, u64> = BTreeMap::new();
-    for (author, ts, ctype) in rows.flatten() {
-        let ms = normalize_unix_ms(ts);
-        if let Some(f) = from_unix_ms {
-            if ms < f {
-                continue;
+    for post in &data.posts {
+        *post_types.entry(post.content_type).or_insert(0) += 1;
+    }
+    Some(SnsAnnualStats {
+        posts: data.posts.len() as u64,
+        post_types,
+        likes_received: data.likes_received,
+        top_likers: data.top_likers,
+        likes_given: data.likes_given,
+        top_liked_authors: data.top_liked_authors,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct SnsPostDetail {
+    pub sent_at_unix_ms: i64,
+    pub content_type: u32,
+    pub caption: String,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SnsDetailedData {
+    pub posts: Vec<SnsPostDetail>,
+    pub interactions_available: bool,
+    pub likes_received: u64,
+    pub comments_received: u64,
+    pub likes_given: u64,
+    pub comments_given: u64,
+    pub top_likers: Vec<(String, u64)>,
+    pub top_commenters: Vec<(String, u64)>,
+    pub top_liked_authors: Vec<(String, u64)>,
+}
+
+fn table_columns_map(conn: &Connection, table_name: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let escaped = table_name.replace('"', "\"\"");
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{escaped}\")")) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                map.insert(col.to_ascii_lowercase(), col);
             }
         }
-        if let Some(t) = to_unix_ms {
-            if ms >= t {
-                continue;
-            }
+    }
+    map
+}
+
+fn quote_col(col: &str) -> String {
+    format!("\"{}\"", col.replace('"', "\"\""))
+}
+
+pub(crate) fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    let bytes = haystack.as_bytes();
+    bytes
+        .windows(needle_lower.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn sns_xml_slice(raw: &str) -> &str {
+    let p1 = find_ascii_ci(raw, b"<snsdataitem");
+    let p2 = find_ascii_ci(raw, b"<timelineobject");
+    match (p1, p2) {
+        (Some(a), Some(b)) => &raw[a.min(b)..],
+        (Some(a), None) => &raw[a..],
+        (None, Some(b)) => &raw[b..],
+        (None, None) => raw,
+    }
+}
+
+fn decode_basic_xml_entities(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_tag_fallback(xml: &str, target_tag: &str) -> Option<String> {
+    let tag_lower = target_tag.to_ascii_lowercase();
+    let open_needle = format!("<{tag_lower}");
+    let close_needle = format!("</{tag_lower}");
+    let mut search_from = 0usize;
+    while search_from < xml.len() {
+        let rest = &xml[search_from..];
+        let rel = find_ascii_ci(rest, open_needle.as_bytes())?;
+        let start = search_from + rel;
+        let after_name = start + open_needle.len();
+        if after_name >= xml.len() {
+            return None;
         }
-        if !clean_my.is_empty() && clean_account_subject_id(&author).eq_ignore_ascii_case(&clean_my) {
-            posts += 1;
-            *post_types.entry(ctype.max(0) as u32).or_insert(0) += 1;
+        let next_byte = xml.as_bytes()[after_name];
+        if !matches!(next_byte, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+            search_from = after_name;
+            continue;
+        }
+        let Some(gt_rel) = xml[after_name..].find('>') else {
+            return None;
+        };
+        let gt_pos = after_name + gt_rel;
+        // Skip self-closing tags like <contentDesc/>
+        if xml[after_name..gt_pos].trim_end().ends_with('/') {
+            search_from = gt_pos + 1;
+            continue;
+        }
+        let inner_start = gt_pos + 1;
+        let mut close_search = inner_start;
+        while close_search < xml.len() {
+            let c_rel = find_ascii_ci(&xml[close_search..], close_needle.as_bytes())?;
+            let c_pos = close_search + c_rel;
+            let c_after = c_pos + close_needle.len();
+            let rest_close = &xml[c_after..];
+            let trimmed_close = rest_close.trim_start();
+            if trimmed_close.starts_with('>') {
+                let mut val = xml[inner_start..c_pos].trim();
+                if let Some(stripped) = val
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|s| s.strip_suffix("]]>"))
+                {
+                    val = stripped.trim();
+                }
+                return Some(decode_basic_xml_entities(val));
+            }
+            close_search = c_after;
+        }
+        return None;
+    }
+    None
+}
+
+pub(crate) fn extract_xml_text_ci(xml: &str, target_tag: &str) -> Option<String> {
+    let slice = sns_xml_slice(xml);
+    let mut reader = Reader::from_str(slice);
+    reader.config_mut().trim_text(true);
+    reader.config_mut().check_end_names = false;
+    let mut in_target = false;
+    let mut text_err = false;
+    let mut buf = Vec::new();
+    let mut collected = String::new();
+    let want = target_tag.as_bytes();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if e.name().as_ref().eq_ignore_ascii_case(want) => {
+                in_target = true;
+                text_err = false;
+                collected.clear();
+            }
+            Ok(Event::End(e)) if e.name().as_ref().eq_ignore_ascii_case(want) => {
+                if in_target {
+                    if text_err {
+                        break;
+                    }
+                    return Some(collected);
+                }
+            }
+            Ok(Event::Text(e)) if in_target => match e.unescape() {
+                Ok(t) => collected.push_str(&t),
+                Err(_) => text_err = true,
+            },
+            Ok(Event::CData(e)) if in_target => {
+                collected.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    extract_xml_tag_fallback(slice, target_tag)
+}
+
+fn list_user_tables(conn: &Connection) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'") else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter(|n| !n.to_ascii_lowercase().starts_with("sqlite_"))
+        .collect()
+}
+
+fn is_excluded_sns_table(low: &str) -> bool {
+    const EXCL_PREFIXES: &[&str] = &[
+        "sqlite_",
+        "snstopitem",
+        "snsconfig",
+        "snsmessage",
+        "snscomment",
+        "snslike",
+        "comment",
+        "notification",
+        "snsdraft",
+        "snsad",
+        "snscover",
+    ];
+    const EXCL_SUFFIXES: &[&str] = &[
+        "_fts",
+        "_content",
+        "_segments",
+        "_segdir",
+        "_docsize",
+        "_stat",
+        "_data",
+        "_idx",
+        "_config",
+    ];
+    EXCL_PREFIXES.iter().any(|p| low.starts_with(p))
+        || EXCL_SUFFIXES.iter().any(|s| low.ends_with(s))
+}
+
+fn find_sns_timeline_tables(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let push_unique = |name: String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        let low = name.to_ascii_lowercase();
+        if !is_excluded_sns_table(&low) && seen.insert(low) {
+            out.push(name);
+        }
+    };
+
+    for desired in [
+        "SnsTimeLine",
+        "SnsUserPage",
+        "FeedsV20",
+        "feeds_v4",
+        "SnsInfo",
+        "SnsFeed",
+        "SnsDetail",
+    ] {
+        if let Some(found) = find_table_case_insensitive(conn, desired) {
+            push_unique(found, &mut out, &mut seen_lower);
         }
     }
 
-    Some(SnsAnnualStats {
+    let tables = list_user_tables(conn);
+    for t in &tables {
+        let low = t.to_ascii_lowercase();
+        if is_excluded_sns_table(&low) {
+            continue;
+        }
+        if low.starts_with("snstimeline")
+            || low.starts_with("snsuser")
+            || low.starts_with("snsalbum")
+            || low.starts_with("snsself")
+            || low.starts_with("feeds")
+            || low.starts_with("snsinfo")
+            || low.starts_with("snsfeed")
+            || low.starts_with("snsdetail")
+        {
+            push_unique(t.clone(), &mut out, &mut seen_lower);
+        }
+    }
+    for t in tables {
+        let low = t.to_ascii_lowercase();
+        if is_excluded_sns_table(&low) || seen_lower.contains(&low) {
+            continue;
+        }
+        let cols = table_columns_map(conn, &t);
+        let has_content = [
+            "content",
+            "content_buf",
+            "contentbuf",
+            "raw_xml",
+            "pack_info_buf",
+            "packinfobuf",
+        ]
+        .iter()
+        .any(|c| cols.contains_key(*c));
+        let has_owner_or_id = [
+            "user_name",
+            "username",
+            "author",
+            "tid",
+            "feed_id",
+            "feedid",
+            "sns_id",
+            "snsid",
+        ]
+        .iter()
+        .any(|c| cols.contains_key(*c));
+        if has_content && has_owner_or_id {
+            push_unique(t, &mut out, &mut seen_lower);
+        }
+    }
+    out
+}
+
+fn find_sns_comment_tables(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let mut push_unique = |name: String| {
+        let low = name.to_ascii_lowercase();
+        if seen_lower.insert(low) {
+            out.push(name);
+        }
+    };
+    for desired in [
+        "CommentV20",
+        "SnsComment",
+        "comments_v4",
+        "SnsLike",
+        "SnsMessage_tmp3",
+    ] {
+        if let Some(found) = find_table_case_insensitive(conn, desired) {
+            push_unique(found);
+        }
+    }
+    for t in list_user_tables(conn) {
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("comment")
+            || low.starts_with("snscomment")
+            || low.starts_with("snslike")
+            || low.starts_with("snsmessage")
+        {
+            push_unique(t);
+        }
+    }
+    out
+}
+
+fn extract_sns_location(xml: &str) -> String {
+    let poi = extract_xml_attr(xml, "location", "poiName")
+        .or_else(|| extract_xml_attr(xml, "location", "poiname"))
+        .unwrap_or_default();
+    let city = extract_xml_attr(xml, "location", "city").unwrap_or_default();
+    let poi_t = poi.trim();
+    let city_t = city.trim();
+    if !poi_t.is_empty() && !city_t.is_empty() && !poi_t.contains(city_t) {
+        format!("{city_t} · {poi_t}")
+    } else if !poi_t.is_empty() {
+        poi_t.to_string()
+    } else {
+        city_t.to_string()
+    }
+}
+
+fn sort_top_counts(map: HashMap<String, u64>, limit: usize) -> Vec<(String, u64)> {
+    let mut rows: Vec<(String, u64)> = map.into_iter().filter(|(k, v)| !k.is_empty() && *v > 0).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows.truncate(limit);
+    rows
+}
+
+fn extract_sns_xml_users(xml: &str, section_tag: &str) -> Vec<String> {
+    let start_pat = format!("<{section_tag}");
+    let end_pat = format!("</{section_tag}>");
+    let Some(s_pos) = xml.find(&start_pat) else {
+        return Vec::new();
+    };
+    let tail = &xml[s_pos..];
+    let slice = tail.find(&end_pat).map(|e| &tail[..e + end_pat.len()]).unwrap_or(tail);
+    let mut reader = Reader::from_str(slice);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut users = Vec::new();
+    let mut in_username = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                if e.name().as_ref().eq_ignore_ascii_case(b"username") {
+                    in_username = true;
+                }
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref().eq_ignore_ascii_case(b"username") {
+                        if let Ok(v) = attr.unescape_value() {
+                            let s = v.trim();
+                            if !s.is_empty() {
+                                users.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref().eq_ignore_ascii_case(b"username") {
+                        if let Ok(v) = attr.unescape_value() {
+                            let s = v.trim();
+                            if !s.is_empty() {
+                                users.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(e)) if in_username => {
+                if let Ok(v) = e.unescape() {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        users.push(s.to_string());
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if e.name().as_ref().eq_ignore_ascii_case(b"username") {
+                    in_username = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    users
+}
+
+pub(crate) fn collect_self_ids(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+    my_subject_id: &str,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let clean_sub = clean_account_subject_id(my_subject_id).to_ascii_lowercase();
+    if !clean_sub.is_empty() {
+        ids.insert(clean_sub);
+    }
+    if let Ok(contacts) = read_contacts_all(layout, default_key_hex, per_db_keys, snapshot_dir) {
+        if let Some(detected) = detect_self_username(&contacts, my_subject_id) {
+            let clean_det = clean_account_subject_id(&detected).to_ascii_lowercase();
+            if !clean_det.is_empty() {
+                ids.insert(clean_det);
+            }
+        }
+    }
+    ids
+}
+
+pub(crate) fn is_self_sns_user(user: &str, self_ids: &HashSet<String>) -> bool {
+    if self_ids.is_empty() {
+        return false;
+    }
+    let clean = clean_account_subject_id(user).to_ascii_lowercase();
+    !clean.is_empty() && self_ids.contains(&clean)
+}
+
+pub fn read_sns_detailed_report(
+    layout: &AccountDbLayout,
+    default_key_hex: Option<&str>,
+    per_db_keys: &HashMap<String, String>,
+    snapshot_dir: Option<&Path>,
+    my_subject_id: &str,
+    from_unix_ms: Option<i64>,
+    to_unix_ms: Option<i64>,
+) -> Option<SnsDetailedData> {
+    let sns_paths: Vec<&Path> = if !layout.sns_dbs.is_empty() {
+        layout.sns_dbs.iter().map(|p| p.as_path()).collect()
+    } else if let Some(p) = layout.sns_db.as_deref() {
+        vec![p]
+    } else {
+        return None;
+    };
+
+    let self_ids = collect_self_ids(layout, default_key_hex, per_db_keys, snapshot_dir, my_subject_id);
+    let mut posts = Vec::new();
+    let mut feed_authors: HashMap<String, String> = HashMap::new();
+    let mut my_feed_ids: HashSet<String> = HashSet::new();
+    let mut seen_post_keys: HashSet<String> = HashSet::new();
+    let mut seen_xml_inter_tids: HashSet<String> = HashSet::new();
+    let mut seen_interactions: HashSet<(String, String, String, bool, i64, String)> = HashSet::new();
+    let mut interactions_available = false;
+    let mut likes_received = 0u64;
+    let mut comments_received = 0u64;
+    let mut likes_given = 0u64;
+    let mut comments_given = 0u64;
+    let mut likers_map: HashMap<String, u64> = HashMap::new();
+    let mut commenters_map: HashMap<String, u64> = HashMap::new();
+    let mut liked_authors_map: HashMap<String, u64> = HashMap::new();
+
+    let mut opened_any_timeline = false;
+    let mut dbs_opened = 0u64;
+    let mut tables_scanned = 0u64;
+    let mut rows_scanned = 0u64;
+    let mut missing_ts_rows = 0u64;
+
+    for sns_db in sns_paths {
+        let conn = match open_db_readonly(
+            sns_db,
+            &layout.storage_root,
+            default_key_hex,
+            per_db_keys,
+            snapshot_dir,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[weflow] sns.db open failed: {}", err.code);
+                continue;
+            }
+        };
+        dbs_opened += 1;
+
+        let timeline_tables = find_sns_timeline_tables(&conn);
+        if timeline_tables.is_empty() {
+            eprintln!("[weflow] sns.db has no recognized timeline table");
+        }
+        for table in timeline_tables {
+            let cols = table_columns_map(&conn, &table);
+            let pick_col = |cands: &[&str]| -> Option<String> {
+                cands.iter().find_map(|c| cols.get(*c).cloned())
+            };
+            let user_col = pick_col(&["user_name", "username", "author"]);
+            let time_col = pick_col(&["create_time", "createtime", "timestamp", "time"]);
+            let type_col = pick_col(&["type", "content_type", "contenttype"]);
+            let content_col = pick_col(&[
+                "content",
+                "content_buf",
+                "contentbuf",
+                "raw_xml",
+                "pack_info_buf",
+                "packinfobuf",
+            ]);
+            let pack_col = pick_col(&["pack_info_buf", "packinfobuf"]).filter(|pc| {
+                content_col
+                    .as_deref()
+                    .map(|cc| !cc.eq_ignore_ascii_case(pc))
+                    .unwrap_or(true)
+            });
+            let id_col = pick_col(&["tid", "feed_id", "feedid", "sns_id", "snsid", "id"]);
+
+            if content_col.is_none() && !(user_col.is_some() && time_col.is_some()) {
+                continue;
+            }
+
+            let sel_user = user_col.as_deref().map(quote_col).unwrap_or_else(|| "''".to_string());
+            let sel_time = time_col.as_deref().map(quote_col).unwrap_or_else(|| "0".to_string());
+            let sel_type = type_col.as_deref().map(quote_col).unwrap_or_else(|| "0".to_string());
+            let sel_content = content_col.as_deref().map(quote_col).unwrap_or_else(|| "''".to_string());
+            let sel_id = id_col.as_deref().map(quote_col).unwrap_or_else(|| "''".to_string());
+            let sel_pack = pack_col.as_deref().map(quote_col).unwrap_or_else(|| "''".to_string());
+            let escaped_table = table.replace('"', "\"\"");
+            let sql = format!(
+                "SELECT {sel_user}, {sel_time}, {sel_type}, {sel_content}, {sel_id}, {sel_pack} FROM \"{escaped_table}\""
+            );
+
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                let author = val_to_string(r.get_ref(0)?);
+                let ts = val_to_i64(r.get_ref(1)?).unwrap_or(0);
+                let ctype = val_to_i64(r.get_ref(2)?).unwrap_or(0);
+                let content = match r.get_ref(3)? {
+                    ValueRef::Text(b) => maybe_decompress_bytes(b),
+                    ValueRef::Blob(b) => maybe_decompress_bytes(b),
+                    _ => String::new(),
+                };
+                let tid = val_to_string(r.get_ref(4)?);
+                let pack = match r.get_ref(5)? {
+                    ValueRef::Text(b) => maybe_decompress_bytes(b),
+                    ValueRef::Blob(b) => maybe_decompress_bytes(b),
+                    _ => String::new(),
+                };
+                Ok((author, ts, ctype, content, tid, pack))
+            }) else {
+                continue;
+            };
+
+            opened_any_timeline = true;
+            tables_scanned += 1;
+
+            for (raw_author, raw_ts, raw_ctype, content, raw_tid, pack) in rows.flatten() {
+                rows_scanned += 1;
+                let tid = raw_tid.trim().to_string();
+                let xml_primary = sns_xml_slice(&content);
+                let xml_pack = if !pack.is_empty() {
+                    sns_xml_slice(&pack)
+                } else {
+                    ""
+                };
+                let extract_field = |tag: &str| -> Option<String> {
+                    extract_xml_text_ci(xml_primary, tag)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            if xml_pack.is_empty() {
+                                None
+                            } else {
+                                extract_xml_text_ci(xml_pack, tag).filter(|s| !s.trim().is_empty())
+                            }
+                        })
+                };
+
+                let author = if !raw_author.trim().is_empty() {
+                    raw_author.trim().to_string()
+                } else {
+                    extract_field("username")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                };
+                let ts = if raw_ts > 0 {
+                    raw_ts
+                } else {
+                    extract_field("createTime")
+                        .or_else(|| extract_field("create_time"))
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0)
+                };
+                if ts <= 0 {
+                    missing_ts_rows += 1;
+                }
+                let is_mine = is_self_sns_user(&author, &self_ids);
+                if !tid.is_empty() && tid != "0" && !author.is_empty() {
+                    feed_authors.insert(tid.clone(), author.clone());
+                    if is_mine {
+                        my_feed_ids.insert(tid.clone());
+                    }
+                }
+                let ms = normalize_unix_ms(ts);
+                if let Some(f) = from_unix_ms {
+                    if ms < f {
+                        continue;
+                    }
+                }
+                if let Some(t) = to_unix_ms {
+                    if ms >= t {
+                        continue;
+                    }
+                }
+
+                let inter_src = if xml_primary.contains("<likeList")
+                    || xml_primary.contains("<likeUserList")
+                    || xml_primary.contains("<commentUserList")
+                {
+                    xml_primary
+                } else if !xml_pack.is_empty()
+                    && (xml_pack.contains("<likeList")
+                        || xml_pack.contains("<likeUserList")
+                        || xml_pack.contains("<commentUserList"))
+                {
+                    xml_pack
+                } else {
+                    ""
+                };
+                if !inter_src.is_empty() {
+                    let allow_xml_inter = tid.is_empty()
+                        || tid == "0"
+                        || seen_xml_inter_tids.insert(tid.clone());
+                    if allow_xml_inter {
+                        let likers = extract_sns_xml_users(inter_src, "likeUserList");
+                        let likers2 = if likers.is_empty() {
+                            extract_sns_xml_users(inter_src, "likeList")
+                        } else {
+                            likers
+                        };
+                        let commenters = extract_sns_xml_users(inter_src, "commentUserList");
+                        if !likers2.is_empty() || !commenters.is_empty() {
+                            interactions_available = true;
+                        }
+                        if is_mine {
+                            for u in likers2 {
+                                if !is_self_sns_user(&u, &self_ids) {
+                                    likes_received += 1;
+                                    *likers_map.entry(u).or_insert(0) += 1;
+                                }
+                            }
+                            for u in commenters {
+                                if !is_self_sns_user(&u, &self_ids) {
+                                    comments_received += 1;
+                                    *commenters_map.entry(u).or_insert(0) += 1;
+                                }
+                            }
+                        } else if !author.is_empty() {
+                            let i_liked = likers2.iter().any(|u| is_self_sns_user(u, &self_ids));
+                            let i_commented =
+                                commenters.iter().any(|u| is_self_sns_user(u, &self_ids));
+                            if i_liked {
+                                likes_given += 1;
+                                *liked_authors_map.entry(author.clone()).or_insert(0) += 1;
+                            }
+                            if i_commented {
+                                comments_given += 1;
+                            }
+                        }
+                    }
+                }
+
+                if is_mine {
+                    let caption = extract_field("contentDesc")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let loc_primary = extract_sns_location(xml_primary);
+                    let location = if !loc_primary.is_empty() || xml_pack.is_empty() {
+                        loc_primary
+                    } else {
+                        extract_sns_location(xml_pack)
+                    };
+                    let mut ctype = if raw_ctype > 0 {
+                        raw_ctype
+                    } else {
+                        extract_field("contentStyle")
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .unwrap_or(0)
+                    };
+                    if ctype <= 0
+                        && !caption.is_empty()
+                        && !xml_primary.contains("<media")
+                        && !xml_pack.contains("<media")
+                    {
+                        ctype = 2;
+                    }
+                    let post_key = if !tid.is_empty() && tid != "0" {
+                        format!("tid:{tid}")
+                    } else {
+                        format!("fb:{ms}:{ctype}:{caption}")
+                    };
+                    if seen_post_keys.insert(post_key) {
+                        posts.push(SnsPostDetail {
+                            sent_at_unix_ms: ms,
+                            content_type: ctype.max(0) as u32,
+                            caption,
+                            location,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Best-effort separate comment/like/message tables (CommentV20 / SnsComment / comments_v4 / SnsLike / SnsMessage_tmp3)
+        for ctable in find_sns_comment_tables(&conn) {
+            let ccols = table_columns_map(&conn, &ctable);
+            let pick_ccol = |cands: &[&str]| -> Option<String> {
+                cands.iter().find_map(|c| ccols.get(*c).cloned())
+            };
+            let from_col = pick_ccol(&[
+                "from_username",
+                "fromusername",
+                "from_user_name",
+                "user_name",
+                "username",
+            ]);
+            let to_col = pick_ccol(&["to_username", "tousername", "to_user_name"]);
+            let c_tid_col = pick_ccol(&["feed_id", "feedid", "tid", "sns_id", "snsid"]);
+            let c_type_col = pick_ccol(&["comment_type", "commenttype", "type"]);
+            let c_time_col = pick_ccol(&["create_time", "createtime", "time", "timestamp"]);
+            let c_content_col = pick_ccol(&["content", "comment_content", "commentcontent"]);
+            if let (Some(fc), Some(tc_tid)) = (from_col, c_tid_col) {
+                if c_type_col.is_none() && c_content_col.is_none() {
+                    continue;
+                }
+                let from_sel = quote_col(&fc);
+                let to_sel = to_col
+                    .as_deref()
+                    .map(quote_col)
+                    .unwrap_or_else(|| "''".to_string());
+                let tid_sel = quote_col(&tc_tid);
+                let type_sel = c_type_col
+                    .as_deref()
+                    .map(quote_col)
+                    .unwrap_or_else(|| "0".to_string());
+                let time_sel = c_time_col
+                    .as_deref()
+                    .map(quote_col)
+                    .unwrap_or_else(|| "0".to_string());
+                let content_sel = c_content_col
+                    .as_deref()
+                    .map(quote_col)
+                    .unwrap_or_else(|| "''".to_string());
+                let esc_ctable = ctable.replace('"', "\"\"");
+                let csql = format!(
+                    "SELECT {from_sel}, {to_sel}, {tid_sel}, {type_sel}, {time_sel}, {content_sel} FROM \"{esc_ctable}\""
+                );
+                if let Ok(mut cstmt) = conn.prepare(&csql) {
+                    if let Ok(crows) = cstmt.query_map([], |r| {
+                        Ok((
+                            val_to_string(r.get_ref(0)?),
+                            val_to_string(r.get_ref(1)?),
+                            val_to_string(r.get_ref(2)?),
+                            val_to_i64(r.get_ref(3)?).unwrap_or(0),
+                            val_to_i64(r.get_ref(4)?).unwrap_or(0),
+                            val_to_string(r.get_ref(5)?),
+                        ))
+                    }) {
+                        for (from_u, to_u, raw_tid, kind, ts, comment_content) in crows.flatten() {
+                            if from_u.is_empty() {
+                                continue;
+                            }
+                            let tid = raw_tid.trim().to_string();
+                            let trimmed_comment = comment_content.trim();
+                            let is_like = if kind == 1 {
+                                true
+                            } else if kind == 2 || !trimmed_comment.is_empty() {
+                                false
+                            } else {
+                                continue;
+                            };
+                            let ms = normalize_unix_ms(ts);
+                            if ms > 0 {
+                                if let Some(f) = from_unix_ms {
+                                    if ms < f {
+                                        continue;
+                                    }
+                                }
+                                if let Some(t) = to_unix_ms {
+                                    if ms >= t {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let dedup_key = (
+                                tid.clone(),
+                                from_u.to_ascii_lowercase(),
+                                to_u.to_ascii_lowercase(),
+                                is_like,
+                                ms,
+                                trimmed_comment.to_string(),
+                            );
+                            if !seen_interactions.insert(dedup_key) {
+                                continue;
+                            }
+                            interactions_available = true;
+                            let from_mine = is_self_sns_user(&from_u, &self_ids);
+                            let target_mine =
+                                my_feed_ids.contains(&tid) || is_self_sns_user(&to_u, &self_ids);
+                            if target_mine && !from_mine {
+                                if is_like {
+                                    likes_received += 1;
+                                    *likers_map.entry(from_u).or_insert(0) += 1;
+                                } else {
+                                    comments_received += 1;
+                                    *commenters_map.entry(from_u).or_insert(0) += 1;
+                                }
+                            } else if from_mine && !target_mine {
+                                let target_author = if !to_u.is_empty() {
+                                    to_u
+                                } else {
+                                    feed_authors.get(&tid).cloned().unwrap_or_default()
+                                };
+                                if is_like {
+                                    likes_given += 1;
+                                    if !target_author.is_empty() {
+                                        *liked_authors_map.entry(target_author).or_insert(0) += 1;
+                                    }
+                                } else {
+                                    comments_given += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "[weflow] sns scan summary: dbs_opened={dbs_opened}, tables_scanned={tables_scanned}, rows_scanned={rows_scanned}, missing_ts_rows={missing_ts_rows}, posts_matched={}",
+        posts.len()
+    );
+
+    if !opened_any_timeline {
+        return None;
+    }
+
+    posts.sort_by_key(|p| p.sent_at_unix_ms);
+
+    Some(SnsDetailedData {
         posts,
-        post_types,
-        likes_received: 0,
-        top_likers: Vec::new(),
-        likes_given: 0,
-        top_liked_authors: Vec::new(),
+        interactions_available,
+        likes_received,
+        comments_received,
+        likes_given,
+        comments_given,
+        top_likers: sort_top_counts(likers_map, 10),
+        top_commenters: sort_top_counts(commenters_map, 10),
+        top_liked_authors: sort_top_counts(liked_authors_map, 10),
     })
 }

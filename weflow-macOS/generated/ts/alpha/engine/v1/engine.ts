@@ -330,6 +330,15 @@ export enum AggregateAnalysisScope {
   AGGREGATE_ANALYSIS_SCOPE_DUAL_REPORT = 4,
   AGGREGATE_ANALYSIS_SCOPE_MENTIONS = 5,
   AGGREGATE_ANALYSIS_SCOPE_FOOTPRINT = 6,
+  AGGREGATE_ANALYSIS_SCOPE_SINGLE_GROUP_REPORT = 7,
+  AGGREGATE_ANALYSIS_SCOPE_ALL_GROUPS_REPORT = 8,
+  AGGREGATE_ANALYSIS_SCOPE_MOMENTS_REPORT = 9,
+  AGGREGATE_ANALYSIS_SCOPE_MEDIA_REPORT = 10,
+  AGGREGATE_ANALYSIS_SCOPE_LEDGER_REPORT = 11,
+  AGGREGATE_ANALYSIS_SCOPE_WORKLIFE_REPORT = 12,
+  AGGREGATE_ANALYSIS_SCOPE_CHRONICLE_REPORT = 13,
+  AGGREGATE_ANALYSIS_SCOPE_SHARES_REPORT = 14,
+  AGGREGATE_ANALYSIS_SCOPE_CIRCLE_REPORT = 15,
   UNRECOGNIZED = -1,
 }
 
@@ -356,6 +365,33 @@ export function aggregateAnalysisScopeFromJSON(object: any): AggregateAnalysisSc
     case 6:
     case "AGGREGATE_ANALYSIS_SCOPE_FOOTPRINT":
       return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_FOOTPRINT;
+    case 7:
+    case "AGGREGATE_ANALYSIS_SCOPE_SINGLE_GROUP_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_SINGLE_GROUP_REPORT;
+    case 8:
+    case "AGGREGATE_ANALYSIS_SCOPE_ALL_GROUPS_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_ALL_GROUPS_REPORT;
+    case 9:
+    case "AGGREGATE_ANALYSIS_SCOPE_MOMENTS_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_MOMENTS_REPORT;
+    case 10:
+    case "AGGREGATE_ANALYSIS_SCOPE_MEDIA_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_MEDIA_REPORT;
+    case 11:
+    case "AGGREGATE_ANALYSIS_SCOPE_LEDGER_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_LEDGER_REPORT;
+    case 12:
+    case "AGGREGATE_ANALYSIS_SCOPE_WORKLIFE_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_WORKLIFE_REPORT;
+    case 13:
+    case "AGGREGATE_ANALYSIS_SCOPE_CHRONICLE_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_CHRONICLE_REPORT;
+    case 14:
+    case "AGGREGATE_ANALYSIS_SCOPE_SHARES_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_SHARES_REPORT;
+    case 15:
+    case "AGGREGATE_ANALYSIS_SCOPE_CIRCLE_REPORT":
+      return AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_CIRCLE_REPORT;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -379,6 +415,24 @@ export function aggregateAnalysisScopeToJSON(object: AggregateAnalysisScope): st
       return "AGGREGATE_ANALYSIS_SCOPE_MENTIONS";
     case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_FOOTPRINT:
       return "AGGREGATE_ANALYSIS_SCOPE_FOOTPRINT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_SINGLE_GROUP_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_SINGLE_GROUP_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_ALL_GROUPS_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_ALL_GROUPS_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_MOMENTS_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_MOMENTS_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_MEDIA_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_MEDIA_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_LEDGER_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_LEDGER_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_WORKLIFE_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_WORKLIFE_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_CHRONICLE_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_CHRONICLE_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_SHARES_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_SHARES_REPORT";
+    case AggregateAnalysisScope.AGGREGATE_ANALYSIS_SCOPE_CIRCLE_REPORT:
+      return "AGGREGATE_ANALYSIS_SCOPE_CIRCLE_REPORT";
     case AggregateAnalysisScope.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -877,6 +931,7 @@ export interface StartAggregateAnalysisRequest {
   fromUnixMs?: bigint | undefined;
   toUnixMs?: bigint | undefined;
   utcOffsetMinutes?: number | undefined;
+  targetConversationIds?: string[] | undefined;
 }
 
 export interface StartAggregateAnalysisResponse {
@@ -7781,6 +7836,7 @@ function createBaseStartAggregateAnalysisRequest(): StartAggregateAnalysisReques
     fromUnixMs: undefined,
     toUnixMs: undefined,
     utcOffsetMinutes: undefined,
+    targetConversationIds: [],
   };
 }
 
@@ -7812,6 +7868,9 @@ export const StartAggregateAnalysisRequest: MessageFns<StartAggregateAnalysisReq
     }
     if (message.utcOffsetMinutes !== undefined) {
       writer.uint32(56).int32(message.utcOffsetMinutes);
+    }
+    for (const v of message.targetConversationIds ?? []) {
+      writer.uint32(66).string(v!);
     }
     return writer;
   },
@@ -7885,6 +7944,14 @@ export const StartAggregateAnalysisRequest: MessageFns<StartAggregateAnalysisReq
             message.utcOffsetMinutes = reader.int32();
             continue;
           }
+          case 8: {
+            if (tag !== 66) {
+              break;
+            }
+
+            (message.targetConversationIds ??= []).push(reader.string());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7930,6 +7997,11 @@ export const StartAggregateAnalysisRequest: MessageFns<StartAggregateAnalysisReq
         : isSet(object.utc_offset_minutes)
         ? globalThis.Number(object.utc_offset_minutes)
         : undefined,
+      targetConversationIds: globalThis.Array.isArray(object?.targetConversationIds)
+        ? object.targetConversationIds.map((e: any) => globalThis.String(e))
+        : globalThis.Array.isArray(object?.target_conversation_ids)
+        ? object.target_conversation_ids.map((e: any) => globalThis.String(e))
+        : [],
     };
   },
 
@@ -7956,6 +8028,9 @@ export const StartAggregateAnalysisRequest: MessageFns<StartAggregateAnalysisReq
     if (message.utcOffsetMinutes !== undefined) {
       obj.utcOffsetMinutes = Math.round(message.utcOffsetMinutes);
     }
+    if (message.targetConversationIds?.length) {
+      obj.targetConversationIds = message.targetConversationIds;
+    }
     return obj;
   },
 
@@ -7977,6 +8052,7 @@ export const StartAggregateAnalysisRequest: MessageFns<StartAggregateAnalysisReq
       ? BigInt(object.toUnixMs)
       : undefined;
     message.utcOffsetMinutes = object.utcOffsetMinutes ?? undefined;
+    message.targetConversationIds = object.targetConversationIds?.map((e) => e) || [];
     return message;
   },
 };
